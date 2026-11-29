@@ -1,239 +1,243 @@
-// The twist, made visible. When a block refuses to be collected it either springs out of its hole and
-// rattles off the rock (bounce), shatters into a swarm of little cubes (burst), or blinks to another
-// patch of the island and plants itself there (warp). Every effect here is a temporary mesh with its
-// own small physics; the world owns the real blocks, this module owns the theatre.
+// The twist. Roughly one block in three refuses to go quietly: it leans out of the hole and
+// bounces away, bursts into a swarm of little cubes, or warps across the island and plants itself
+// again. The pieces here are pure animation and world edits; the meter is the Quest's business.
 
 import * as THREE from 'three';
-import { BLOCK, MISCHIEF_CHANCE, HUES } from './settings.js';
-import { buildBlockGeometry } from './terrain.js';
+import { BLOCK, HUES, WORLD } from './settings.js';
+
+const MINI_SIZE = 0.3;
+const BURST_COUNT = 9;
+
+const boxGeometry = new THREE.BoxGeometry(1, 1, 1);
+const miniGeometry = new THREE.BoxGeometry(MINI_SIZE, MINI_SIZE, MINI_SIZE);
+
+export const MISCHIEF_KINDS = ['bounce', 'burst', 'warp'];
 
 export class Mischief {
-  constructor(scene, atlas, world) {
+  constructor(scene, world, callbacks = {}) {
     this.scene = scene;
-    this.atlas = atlas;
     this.world = world;
-    this.effects = [];
-    this.geometryCache = new Map();
-    this.blockMaterials = new Map();
-    this.sparkGeometry = new THREE.BoxGeometry(0.26, 0.26, 0.26);
-    this.random = Math.random;
+    this.callbacks = callbacks;
+    this.pieces = [];
+    this.materials = new Map();
+    this.miniMaterials = new Map();
+  }
+
+  #material(id) {
+    if (!this.materials.has(id)) {
+      this.materials.set(id, new THREE.MeshLambertMaterial({ color: HUES[id] ?? 0x8bab5c }));
+    }
+    return this.materials.get(id);
+  }
+
+  #miniMaterial(id) {
+    if (!this.miniMaterials.has(id)) {
+      this.miniMaterials.set(id, new THREE.MeshLambertMaterial({ color: HUES[id] ?? 0x8bab5c }));
+    }
+    return this.miniMaterials.get(id);
+  }
+
+  /** Choose what a revolting block does. */
+  pick() {
+    return MISCHIEF_KINDS[Math.floor(Math.random() * MISCHIEF_KINDS.length)];
   }
 
   setWorld(world) {
     this.world = world;
   }
 
-  clear() {
-    for (const effect of this.effects) this.#remove(effect);
-    this.effects.length = 0;
+  /** Fire one of the three reactions for a block that just left the world. */
+  play(kind, blockId, x, y, z) {
+    if (!this.scene) return;
+    if (kind === 'burst') this.#burst(blockId, x, y, z);
+    else if (kind === 'warp') this.#warp(blockId, x, y, z);
+    else this.#bounce(blockId, x, y, z);
   }
 
-  #geometry(id) {
-    if (!this.geometryCache.has(id)) {
-      this.geometryCache.set(id, buildBlockGeometry(id, this.atlas));
-    }
-    return this.geometryCache.get(id);
-  }
-
-  #blockMaterial(id) {
-    if (!this.blockMaterials.has(id)) {
-      this.blockMaterials.set(
-        id,
-        new THREE.MeshLambertMaterial({
-          map: this.atlas.texture,
-          vertexColors: true,
-        }),
-      );
-    }
-    return this.blockMaterials.get(id);
-  }
-
-  /** Roll the dice: should this block misbehave, and if so how? */
-  roll() {
-    if (Math.random() >= MISCHIEF_CHANCE) return null;
-    const options = ['bounce', 'burst', 'warp'];
-    return options[Math.floor(Math.random() * options.length)];
-  }
-
-  /**
-   * Set an effect loose at a block that has just been broken. Returns `{ kind, landed }`, where
-   * `landed` is the new block position for a warp, or null.
-   */
-  play(kind, id, x, y, z) {
-    if (kind === 'bounce') {
-      this.#bounce(id, x, y, z);
-      return { kind, landed: null };
-    }
-    if (kind === 'burst') {
-      this.#burst(id, x, y, z);
-      return { kind, landed: null };
-    }
-    const landed = this.#warp(id, x, y, z);
-    return { kind: 'warp', landed };
-  }
-
-  #bounce(id, x, y, z) {
-    const mesh = new THREE.Mesh(this.#geometry(id), this.#blockMaterial(id));
-    mesh.scale.setScalar(0.92);
+  #bounce(blockId, x, y, z) {
+    const mesh = new THREE.Mesh(boxGeometry, this.#material(blockId));
     mesh.position.set(x + 0.5, y + 0.5, z + 0.5);
-    mesh.rotation.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
+    mesh.rotation.set(0, (Math.random() - 0.5) * 0.4, 0);
     this.scene.add(mesh);
     const angle = Math.random() * Math.PI * 2;
-    const speed = 3 + Math.random() * 3;
-    this.effects.push({
+    const shove = 2.4 + Math.random() * 2.2;
+    this.pieces.push({
       kind: 'bounce',
       mesh,
-      velocity: new THREE.Vector3(Math.cos(angle) * speed, 6.5 + Math.random() * 3, Math.sin(angle) * speed),
-      spin: new THREE.Vector3((Math.random() - 0.5) * 9, (Math.random() - 0.5) * 9, (Math.random() - 0.5) * 9),
-      life: 2.6,
-      age: 0,
+      blockId,
+      velocity: new THREE.Vector3(Math.cos(angle) * shove, 7.4 + Math.random() * 2.6, Math.sin(angle) * shove),
+      spin: new THREE.Vector3(2.6, 3.4, 2.2),
       bounces: 0,
+      age: 0,
+      settled: false,
     });
   }
 
-  #burst(id, x, y, z) {
-    const color = HUES[id] ?? 0xd8d4c0;
-    const count = 9 + Math.floor(Math.random() * 5);
-    for (let i = 0; i < count; i++) {
-      const material = new THREE.MeshLambertMaterial({ color, transparent: true, opacity: 1 });
-      const mesh = new THREE.Mesh(this.sparkGeometry, material);
-      const scale = 0.6 + Math.random() * 1.1;
-      mesh.scale.setScalar(scale);
-      mesh.position.set(x + 0.5 + (Math.random() - 0.5) * 0.6, y + 0.5 + (Math.random() - 0.5) * 0.6, z + 0.5 + (Math.random() - 0.5) * 0.6);
-      mesh.rotation.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
+  #burst(blockId, x, y, z) {
+    const origin = new THREE.Vector3(x + 0.5, y + 0.5, z + 0.5);
+    for (let i = 0; i < BURST_COUNT; i++) {
+      const mesh = new THREE.Mesh(miniGeometry, this.#miniMaterial(blockId));
+      const spread = Math.random() * Math.PI * 2;
+      const lift = 0.4 + Math.random() * 0.9;
+      mesh.position.copy(origin);
       this.scene.add(mesh);
-      const angle = Math.random() * Math.PI * 2;
-      const outward = 2.4 + Math.random() * 4.4;
-      this.effects.push({
-        kind: 'spark',
+      const speed = 2.2 + Math.random() * 3.4;
+      this.pieces.push({
+        kind: 'mini',
         mesh,
-        ownedMaterial: true,
-        velocity: new THREE.Vector3(Math.cos(angle) * outward, 2 + Math.random() * 6, Math.sin(angle) * outward),
-        spin: new THREE.Vector3((Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14),
-        life: 1.1 + Math.random() * 0.5,
+        velocity: new THREE.Vector3(Math.cos(spread) * speed, 3.2 + Math.random() * 3.6, Math.sin(spread) * speed),
+        spin: new THREE.Vector3(Math.random() * 9, Math.random() * 9, Math.random() * 9),
         age: 0,
+        life: 0.85 + Math.random() * 0.45,
+        scale: MINI_SIZE + lift * 0.1,
       });
     }
+    this.callbacks.onBurst?.({ x, y, z });
   }
 
-  #warp(id, x, y, z) {
-    // A ghost of the block collapses where it stood…
-    const ghost = new THREE.Mesh(this.#geometry(id), this.#blockMaterial(id));
-    ghost.position.set(x + 0.5, y + 0.5, z + 0.5);
+  #warp(blockId, x, y, z) {
+    const origin = new THREE.Vector3(x + 0.5, y + 0.5, z + 0.5);
+    const ghost = new THREE.Mesh(boxGeometry, this.#material(blockId));
+    ghost.position.copy(origin);
     this.scene.add(ghost);
-    this.effects.push({ kind: 'ghost', mesh: ghost, life: 0.5, age: 0, velocity: new THREE.Vector3(0, 1.2, 0) });
+    this.pieces.push({ kind: 'vanish', mesh: ghost, age: 0, life: 0.3 });
 
-    // …and it reappears on the surface somewhere else nearby.
-    const world = this.world;
-    const center = Math.floor(world.size / 2);
-    let landed = null;
-    for (let attempt = 0; attempt < 40; attempt++) {
-      const angle = Math.random() * Math.PI * 2;
-      const radius = 7 + Math.random() * 22;
-      const tx = Math.floor(center + Math.cos(angle) * radius);
-      const tz = Math.floor(center + Math.sin(angle) * radius);
-      const top = world.topSolidY(tx, tz);
-      if (top < 1) continue;
-      if (Math.abs(tx - x) + Math.abs(tz - z) < 5) continue;
-      if (world.get(tx, top, tz) === BLOCK.SHARD || world.get(tx, top, tz) === BLOCK.WARDEN) continue;
-      if (world.get(tx, top + 1, tz) !== BLOCK.AIR) continue;
-      if (world.set(tx, top + 1, tz, id)) {
-        landed = { x: tx, y: top + 1, z: tz };
-        break;
-      }
-    }
+    const spot = this.#findLanding();
+    if (!spot) return;
+    this.world.set(spot.x, spot.y, spot.z, blockId);
+    this.world.rebuildDirty(4);
 
-    if (landed) {
-      for (let i = 0; i < 7; i++) {
-        const material = new THREE.MeshBasicMaterial({ color: HUES[BLOCK.SHARD], transparent: true, opacity: 0.9 });
-        const mesh = new THREE.Mesh(this.sparkGeometry, material);
-        mesh.position.set(landed.x + 0.5, landed.y + 0.5, landed.z + 0.5);
-        mesh.scale.setScalar(0.4 + Math.random() * 0.5);
-        this.scene.add(mesh);
-        const angle = Math.random() * Math.PI * 2;
-        this.effects.push({
-          kind: 'spark',
-          mesh,
-          ownedMaterial: true,
-          velocity: new THREE.Vector3(Math.cos(angle) * 2.2, 1 + Math.random() * 2.4, Math.sin(angle) * 2.2),
-          spin: new THREE.Vector3(Math.random() * 8, Math.random() * 8, Math.random() * 8),
-          life: 0.6,
-          age: 0,
-        });
-      }
+    const landing = new THREE.Mesh(boxGeometry, this.#material(blockId));
+    landing.position.set(spot.x + 0.5, spot.y + 0.5, spot.z + 0.5);
+    landing.scale.setScalar(0.25);
+    this.scene.add(landing);
+    this.pieces.push({ kind: 'arrive', mesh: landing, age: 0, life: 0.26 });
+    this.callbacks.onWarp?.({ x: spot.x, y: spot.y, z: spot.z });
+  }
+
+  #findLanding() {
+    for (let attempt = 0; attempt < 26; attempt++) {
+      const x = 3 + Math.floor(Math.random() * (WORLD.size - 6));
+      const z = 3 + Math.floor(Math.random() * (WORLD.size - 6));
+      const top = this.world.topSolidY(x, z);
+      if (top < 1 || top >= WORLD.height - 2) continue;
+      if (this.world.get(x, top + 1, z) !== BLOCK.AIR) continue;
+      return { x, y: top + 1, z };
     }
-    return landed;
+    return null;
+  }
+
+  #landed(position) {
+    const below = Math.floor(position.y - 0.5 - 0.06);
+    return this.world.isSolid(Math.floor(position.x), below, Math.floor(position.z));
+  }
+
+  #plant(piece) {
+    const x = Math.floor(piece.mesh.position.x);
+    const y = Math.floor(piece.mesh.position.y + 0.1);
+    const z = Math.floor(piece.mesh.position.z);
+    if (this.world.inside(x, y, z) && this.world.get(x, y, z) === BLOCK.AIR) {
+      this.world.set(x, y, z, piece.blockId);
+      this.world.rebuildDirty(3);
+      return true;
+    }
+    // Wedged in rock: settle just above the surface instead.
+    const surface = this.world.topSolidY(x, z);
+    if (surface > 0 && surface + 1 < WORLD.height && this.world.get(x, surface + 1, z) === BLOCK.AIR) {
+      this.world.set(x, surface + 1, z, piece.blockId);
+      this.world.rebuildDirty(3);
+      return true;
+    }
+    return false;
+  }
+
+  #remove(piece) {
+    this.scene.remove(piece.mesh);
   }
 
   update(dt) {
-    const world = this.world;
-    for (let i = this.effects.length - 1; i >= 0; i--) {
-      const effect = this.effects[i];
-      effect.age += dt;
-      const mesh = effect.mesh;
-
-      if (effect.kind === 'bounce') {
-        effect.velocity.y -= 20 * dt;
-        const next = mesh.position.clone().addScaledVector(effect.velocity, dt);
-        const below = world.get(Math.floor(next.x), Math.floor(next.y - 0.5), Math.floor(next.z));
-        if (below !== BLOCK.AIR && effect.velocity.y < 0) {
-          effect.velocity.y = -effect.velocity.y * 0.58;
-          effect.velocity.x *= 0.78;
-          effect.velocity.z *= 0.78;
-          effect.bounces++;
-          next.y = Math.floor(next.y - 0.5) + 1.52;
-          if (effect.bounces > 2) {
-            effect.velocity.x *= 1.4;
-            effect.velocity.z *= 1.4;
+    if (!this.pieces.length) return;
+    const gravity = 24;
+    const survivors = [];
+    for (const piece of this.pieces) {
+      piece.age += dt;
+      if (piece.kind === 'bounce') {
+        const mesh = piece.mesh;
+        piece.velocity.y -= gravity * dt;
+        const next = mesh.position.clone().addScaledVector(piece.velocity, dt);
+        if (this.#landed(next) && piece.velocity.y < 0) {
+          mesh.position.y = Math.floor(next.y - 0.5) + 1.5;
+          piece.velocity.y *= -0.42;
+          piece.velocity.x *= 0.62;
+          piece.velocity.z *= 0.62;
+          piece.bounces++;
+          if (piece.bounces >= 3) {
+            piece.settled = true;
+            mesh.position.copy(next).setY(Math.floor(next.y - 0.5) + 1.5);
+          }
+        } else {
+          mesh.position.copy(next);
+        }
+        mesh.rotation.x += piece.spin.x * dt;
+        mesh.rotation.y += piece.spin.y * dt;
+        mesh.rotation.z += piece.spin.z * dt;
+        if (piece.settled) {
+          if (this.#plant(piece)) {
+            this.#remove(piece);
+            continue;
+          }
+          if (piece.age > 3.4) {
+            this.#remove(piece);
+            continue;
           }
         }
-        const side = world.get(Math.floor(next.x + Math.sign(effect.velocity.x) * 0.5), Math.floor(next.y), Math.floor(next.z));
-        if (side !== BLOCK.AIR) effect.velocity.x *= -0.6;
-        const depth = world.get(Math.floor(next.x), Math.floor(next.y), Math.floor(next.z + Math.sign(effect.velocity.z) * 0.5));
-        if (depth !== BLOCK.AIR) effect.velocity.z *= -0.6;
-        mesh.position.copy(next);
-      } else if (effect.kind === 'spark') {
-        effect.velocity.y -= 17 * dt;
-        mesh.position.addScaledVector(effect.velocity, dt);
-        const ground = world.get(Math.floor(mesh.position.x), Math.floor(mesh.position.y - 0.1), Math.floor(mesh.position.z));
-        if (ground !== BLOCK.AIR) {
-          mesh.position.y = Math.floor(mesh.position.y - 0.1) + 0.55;
-          effect.velocity.y *= -0.35;
-          effect.velocity.x *= 0.7;
-          effect.velocity.z *= 0.7;
-          effect.spin.multiplyScalar(0.6);
+        if (piece.age > 6) {
+          this.#remove(piece);
+          continue;
         }
-      } else if (effect.kind === 'ghost') {
-        mesh.position.addScaledVector(effect.velocity, dt);
-      }
-
-      if (effect.spin) {
-        mesh.rotation.x += effect.spin.x * dt;
-        mesh.rotation.y += effect.spin.y * dt;
-        mesh.rotation.z += effect.spin.z * dt;
-      }
-      if (effect.kind === 'ghost') {
-        const t = Math.min(1, effect.age / effect.life);
-        mesh.scale.setScalar(Math.max(0.01, 1 - t));
-        mesh.rotation.y += dt * 6;
-      } else {
-        const left = effect.life - effect.age;
-        if (left < 0.28) mesh.scale.multiplyScalar(Math.max(0.01, left / 0.28) * 0.96);
-        if (mesh.material.transparent && mesh.material.opacity !== undefined) {
-          mesh.material.opacity = Math.min(1, Math.max(0, left / 0.28));
+      } else if (piece.kind === 'mini') {
+        const mesh = piece.mesh;
+        piece.velocity.y -= gravity * dt;
+        const next = mesh.position.clone().addScaledVector(piece.velocity, dt);
+        if (this.#landed(next) && piece.velocity.y < 0) {
+          piece.velocity.y *= -0.28;
+          piece.velocity.x *= 0.5;
+          piece.velocity.z *= 0.5;
+          if (Math.abs(piece.velocity.y) < 1.4) piece.velocity.set(0, 0, 0);
+        } else {
+          mesh.position.copy(next);
+        }
+        mesh.rotation.x += piece.spin.x * dt;
+        mesh.rotation.y += piece.spin.y * dt;
+        const fade = Math.min(1, (piece.life - piece.age) / 0.28);
+        mesh.scale.setScalar(Math.max(0.02, fade));
+        if (piece.age >= piece.life) {
+          this.#remove(piece);
+          continue;
+        }
+      } else if (piece.kind === 'vanish') {
+        const t = 1 - Math.min(1, piece.age / piece.life);
+        piece.mesh.scale.setScalar(Math.max(0.02, t));
+        piece.mesh.rotation.y += 7 * dt;
+        if (piece.age >= piece.life) {
+          this.#remove(piece);
+          continue;
+        }
+      } else if (piece.kind === 'arrive') {
+        const t = Math.min(1, piece.age / piece.life);
+        piece.mesh.scale.setScalar(0.25 + 0.75 * t);
+        if (piece.age >= piece.life) {
+          this.#remove(piece);
+          continue;
         }
       }
-
-      if (effect.age >= effect.life || mesh.position.y < -20) {
-        this.#remove(effect);
-        this.effects.splice(i, 1);
-      }
+      survivors.push(piece);
     }
+    this.pieces = survivors;
   }
 
-  #remove(effect) {
-    this.scene.remove(effect.mesh);
-    // Shared block materials are cached for reuse; only the per-spark materials belong to one effect.
-    if (effect.ownedMaterial && effect.mesh.material?.dispose) effect.mesh.material.dispose();
+  clear() {
+    for (const piece of this.pieces) this.scene.remove(piece.mesh);
+    this.pieces = [];
   }
 }

@@ -1,17 +1,16 @@
-// Hand-in script for Mischief Mine (Node 22, standard library only).
-//
-// `node main.ts` assembles what make.fun scores: the static game, its screenshots and a
-// dossier.json the scorer can rebuild byte for byte. The output directory comes from
-// MAKEFUN_OUTPUT_DIR and defaults to ./out; it is created if absent, and both handed-in
-// directories are replaced wholesale so a stale file from an earlier run never sneaks in.
-import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+// Hand-in for make.fun's Make Minecraft bounty: copy the playable game and its screenshots into the
+// output directory, then write the canonical dossier the scorer compares against. Node 22+ runs this
+// file directly (type stripping), Node's standard library only.
+
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 
-/** The directories copied into the entry, relative to the repository root. */
-const HANDED_IN = ['game', 'screenshots'] as const;
+const ROOT = dirname(fileURLToPath(import.meta.url));
+const OUTPUT = resolve(process.env.MAKEFUN_OUTPUT_DIR ?? './out');
+const COPIES = ['game', 'screenshots'] as const;
 
-/** Caps from the bounty's gate.json: text_max_bytes, screenshots and the game tree's limits. */
 const CAPS = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
@@ -20,25 +19,24 @@ const CAPS = {
   game_path_max_bytes: 1000,
 } as const;
 
-function outputDir(): string {
-  const configured = process.env.MAKEFUN_OUTPUT_DIR?.trim();
-  return resolve(configured && configured.length > 0 ? configured : 'out');
-}
-
 function main(): void {
-  const root = import.meta.dirname;
-  const out = outputDir();
-  mkdirSync(out, { recursive: true });
+  const output = OUTPUT;
+  mkdirSync(output, { recursive: true });
 
-  for (const name of HANDED_IN) {
-    const destination = resolve(out, name);
-    rmSync(destination, { recursive: true, force: true });
-    cpSync(resolve(root, name), destination, { recursive: true });
+  for (const name of COPIES) {
+    const from = join(ROOT, name);
+    const to = join(output, name);
+    if (!existsSync(from)) throw new Error(`main.ts: missing ${name}/ next to main.ts at ${ROOT}`);
+    rmSync(to, { recursive: true, force: true });
+    cpSync(from, to, { recursive: true });
   }
 
-  const dossier = buildDossier(out, CAPS);
-  writeFileSync(resolve(out, 'dossier.json'), dossier);
-  console.log(`wrote ${resolve(out, 'dossier.json')} (${dossier.byteLength} bytes)`);
+  const dossier = buildDossier(output, CAPS);
+  const target = join(output, 'dossier.json');
+  writeFileSync(target, dossier);
+
+  console.log(`main.ts: copied ${COPIES.join(', ')} to ${output}`);
+  console.log(`main.ts: wrote ${target} (${dossier.byteLength} bytes)`);
 }
 
 main();
