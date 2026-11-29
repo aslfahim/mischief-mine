@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>Mischief Mine — a voxel mine that digs back</title>
+  <meta name="description" content="A first-person voxel mine where about one block in three refuses to be collected: it bounces, bursts or warps away. Recover eight prism shards before the mischief meter fills." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23141a21'/%3E%3Cpath d='M16 4l7 8-7 8-7-8z' fill='%235be8d6'/%3E%3Cpath d='M16 4l7 8h-14z' fill='%23a9fff3'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app">
+    <canvas id="game" aria-label="Mischief Mine first-person view of a voxel island"></canvas>
+
+    <div id="hud">
+      <section class="panel panel-goal" aria-label="Prism shard goal">
+        <p class="panel-kicker">Mischief Mine</p>
+        <div class="goal-row">
+          <span class="goal-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 2l7 8-7 12-7-12z" fill="currentColor"/><path d="M12 2l7 8H5z" fill="rgba(255,255,255,.55)"/></svg>
+          </span>
+          <div>
+            <p class="goal-title">Prism shards</p>
+            <p class="goal-count"><span id="shard-count">0</span><span class="goal-of">/ <span id="shard-goal">8</span></span></p>
+          </div>
+        </div>
+        <div class="compass-row">
+          <span id="compass-arrow" class="compass-arrow" aria-hidden="true">▲</span>
+          <span id="compass-text">Find the nearest shard</span>
+        </div>
+      </section>
+
+      <section class="panel panel-mischief" aria-label="Mischief meter">
+        <div class="meter-head">
+          <span class="panel-kicker">Mischief</span>
+          <span id="mischief-value">0%</span>
+        </div>
+        <div class="meter-track" id="meter-track">
+          <div class="meter-fill" id="meter-fill"></div>
+          <div class="meter-ticks" aria-hidden="true"></div>
+        </div>
+        <p class="meter-note">Full meter ends the run</p>
+        <div class="score-row">
+          <span>Score</span>
+          <strong id="score-value">0</strong>
+        </div>
+      </section>
+
+      <div id="crosshair" aria-hidden="true"><i></i><i></i><i class="dot"></i></div>
+      <div id="toast" role="status" aria-live="polite"></div>
+
+      <div id="hotbar-wrap">
+        <p id="item-name" class="item-name">Loam</p>
+        <div id="hotbar" role="toolbar" aria-label="Block hotbar"></div>
+        <p class="hotbar-hint"><b>1–6</b> blocks · <b>LMB</b> mine · <b>RMB</b> place · <b>R</b> restart</p>
+      </div>
+    </div>
+
+    <div id="overlay" class="overlay">
+      <div class="overlay-scrim"></div>
+
+      <div class="panel overlay-panel" id="overlay-panel">
+        <p class="eyebrow" id="overlay-eyebrow">A voxel mine with a temper</p>
+        <h1 class="title" id="overlay-title">Mischief <span>Mine</span></h1>
+        <p class="lede" id="overlay-lede">
+          Dig out eight prism shards before the mine's mischief boils over. The catch:
+          the rock you hit does not always want to be collected.
+        </p>
+
+        <div class="twist-cards" id="twist-cards">
+          <article class="twist-card twist-bounce">
+            <span class="twist-glyph" aria-hidden="true">⟲</span>
+            <h2>Bounce</h2>
+            <p>It springs out of the hole and rattles off the walls.</p>
+          </article>
+          <article class="twist-card twist-burst">
+            <span class="twist-glyph" aria-hidden="true">✶</span>
+            <h2>Burst</h2>
+            <p>It shatters into a swarm of angry little cubes.</p>
+          </article>
+          <article class="twist-card twist-warp">
+            <span class="twist-glyph" aria-hidden="true">⇢</span>
+            <h2>Warp</h2>
+            <p>It blinks across the valley and plants itself again.</p>
+          </article>
+        </div>
+
+        <div class="start-row">
+          <button id="play-button" type="button" hidden>Enter the mine</button>
+          <div id="loading" class="loading">
+            <span class="spinner" aria-hidden="true"></span>
+            <span>Lighting the tunnels</span>
+            <span id="load-pct">0%</span>
+          </div>
+        </div>
+
+        <ul class="controls" aria-label="Controls">
+          <li><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>walk</span></li>
+          <li><kbd>Space</kbd><span>jump</span></li>
+          <li><kbd>Shift</kbd><span>sprint</span></li>
+          <li><kbd>Mouse</kbd><span>look</span></li>
+          <li><kbd>LMB</kbd><span>mine</span></li>
+          <li><kbd>RMB</kbd><span>place</span></li>
+          <li><kbd>Esc</kbd><span>pause</span></li>
+          <li><kbd>R</kbd><span>restart</span></li>
+          <li><kbd>M</kbd><span>mute</span></li>
+        </ul>
+
+        <div class="stats-row" id="stats-row" hidden>
+          <div><span>Shards</span><strong id="stat-shards">0 / 8</strong></div>
+          <div><span>Score</span><strong id="stat-score">0</strong></div>
+          <div><span>Time</span><strong id="stat-time">0:00</strong></div>
+        </div>
+
+        <p class="footnote" id="overlay-footnote">WASD move · Space jump · Shift sprint · mouse look · Esc pause</p>
+      </div>
+    </div>
+
+    <div class="vignette" aria-hidden="true"></div>
+  </div>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three/three.module.min.js"
+      }
+    }
+  </script>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
