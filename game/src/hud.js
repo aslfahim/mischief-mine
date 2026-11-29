@@ -1,192 +1,263 @@
-// The heads-up display and every full-screen panel: goal, mischief meter, compass, hotbar, toasts
-// and the title, pause, win and loss screens.
+// Everything the player reads that isn't in the 3D view: shard count and compass, the mischief meter,
+// score, the hotbar with its stock counts, transient toasts, and the big overlay that switches
+// between the title, pause, win and loss screens. The HUD only ever reflects state handed to it.
 
 import { BLOCKS, HOTBAR, MISCHIEF_MAX, MISCHIEF_WARN } from './settings.js';
 
 const $ = (id) => document.getElementById(id);
 
-const TITLE_COPY = {
-  eyebrow: 'A voxel mine with a temper',
-  title: 'Mischief <span>Mine</span>',
-  lede: 'Dig out eight prism shards before the mine\u2019s mischief boils over. The catch: the rock you hit does not always want to be collected.',
-  footnote: 'WASD move \u00b7 Space jump \u00b7 Shift sprint \u00b7 mouse look \u00b7 Esc pause \u00b7 R restart',
-  button: 'Enter the mine',
-};
-
-const COPY = {
-  paused: {
-    eyebrow: 'Paused \u2014 the mine waits',
-    title: 'Catch your <span>breath</span>',
-    lede: 'Nothing moves while you are out. Resume when you are ready, or start the run over from the top of the valley.',
-    footnote: 'Esc or Resume returns to the mine \u00b7 R starts a new run',
-    button: 'Resume',
-  },
-  won: {
-    eyebrow: 'Mine tamed',
-    title: 'Every shard <span>recovered</span>',
-    lede: 'Eight prism shards, one very annoyed island. The tunnels settle, the rock stops grumbling, and the valley is yours to build in.',
-    footnote: 'Press R to run the mine again',
-    button: 'Run it again',
-  },
-  lost: {
-    eyebrow: 'The mine wins',
-    title: 'Mischief <span>overflowed</span>',
-    lede: 'The rock got the last word. Every shard you pulled out is counted; the next run starts with a quieter valley and a cleaner plan.',
-    footnote: 'Press R to try a fresh mine',
-    button: 'Try again',
-  },
-};
+function formatClock(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
 
 export class Hud {
-  constructor({ atlas, onAction }) {
-    this.atlas = atlas;
-    this.onAction = onAction;
+  constructor() {
+    this.root = $('hud');
     this.overlay = $('overlay');
     this.panel = $('overlay-panel');
-    this.hud = $('hud');
+    this.eyebrow = $('overlay-eyebrow');
+    this.title = $('overlay-title');
+    this.lede = $('overlay-lede');
+    this.cards = $('twist-cards');
+    this.primary = $('play-button');
+    this.loading = $('loading');
+    this.loadPct = $('load-pct');
+    this.stats = $('stats-row');
+    this.controls = $('controls');
+    this.footnote = $('overlay-footnote');
+    this.scoreValue = $('score-value');
+    this.mischiefValue = $('mischief-value');
+    this.meterFill = $('meter-fill');
+    this.meterPanel = $('mischief-panel');
+    this.shardCount = $('shard-count');
+    this.shardGoal = $('shard-goal');
+    this.shardPips = $('shard-pips');
+    this.compassArrow = $('compass-arrow');
+    this.compassText = $('compass-text');
+    this.toastEl = $('toast');
+    this.hotbar = $('hotbar');
+    this.itemName = $('item-name');
+    this.statShards = $('stat-shards');
+    this.statScore = $('stat-score');
+    this.statTime = $('stat-time');
+    this.statMined = $('stat-mines');
+    this.statPlaced = $('stat-placed');
+    this.meterNote = $('meter-note');
+    this.hint = $('hint-bar');
+
+    this.onSelect = null;
+    this.onPrimary = null;
     this.toastTimer = 0;
-    this.slots = [];
-    this.buildHotbar();
-    $('shard-goal').textContent = '8';
-    $('play-button').addEventListener('click', () => this.onAction?.());
+    this.selected = HOTBAR[0];
+    this.pips = [];
+    this.slots = new Map();
+    this.lastMode = null;
 
-    this.overlay.dataset.kind = 'title';
-    this.setOverlay('title');
-  }
-
-  buildHotbar() {
-    const bar = $('hotbar');
-    bar.textContent = '';
-    HOTBAR.forEach((id, index) => {
-      const def = BLOCKS[id];
-      const slot = document.createElement('div');
-      slot.className = 'slot';
-      slot.title = `${def.name} (${index + 1})`;
-
-      const num = document.createElement('span');
-      num.className = 'num';
-      num.textContent = String(index + 1);
-      slot.appendChild(num);
-
-      const img = document.createElement('img');
-      img.src = this.atlas.icon(def.tiles.side);
-      img.alt = def.name;
-      img.draggable = false;
-      slot.appendChild(img);
-
-      const count = document.createElement('span');
-      count.className = 'count';
-      count.textContent = '0';
-      slot.appendChild(count);
-
-      bar.appendChild(slot);
-      this.slots.push({ slot, count });
-    });
-  }
-
-  select(index) {
-    this.slots.forEach(({ slot }, i) => slot.classList.toggle('active', i === index));
-  }
-
-  setItemName(name) {
-    const label = $('item-name');
-    label.textContent = name;
-    label.classList.add('visible');
-    clearTimeout(this.nameTimer);
-    this.nameTimer = setTimeout(() => label.classList.remove('visible'), 1500);
-  }
-
-  setGoal(goal) {
-    $('shard-goal').textContent = String(goal);
-  }
-
-  setInventory(inventory) {
-    HOTBAR.forEach((id, i) => {
-      const amount = inventory[id] ?? 0;
-      this.slots[i].count.textContent = String(amount);
-      this.slots[i].slot.classList.toggle('empty', amount === 0);
-    });
-  }
-
-  update(quest, compass) {
-    $('shard-count').textContent = String(quest.shards);
-    $('mischief-value').textContent = `${Math.round(quest.mischief)}%`;
-    $('meter-fill').style.width = `${Math.max(0, Math.min(100, (quest.mischief / MISCHIEF_MAX) * 100))}%`;
-    $('score-value').textContent = String(quest.score);
-    // Pulse the meter itself, not only its colour, once the run is close to failing.
-    $('meter-track').classList.toggle('danger', quest.mischief >= MISCHIEF_WARN);
-
-    const arrow = $('compass-arrow');
-    const text = $('compass-text');
-    if (!compass) {
-      arrow.style.transform = 'rotate(0deg)';
-      arrow.style.opacity = '0.35';
-      text.textContent = 'All shards recovered';
-    } else {
-      arrow.style.opacity = '1';
-      arrow.style.transform = `rotate(${compass.degrees}deg)`;
-      text.textContent = `${Math.max(1, Math.round(compass.distance))} blocks to the nearest shard`;
+    if (this.primary) {
+      this.primary.addEventListener('click', () => {
+        if (this.onPrimary) this.onPrimary();
+      });
     }
-
-    $('mischief-value').style.color = quest.mischief >= MISCHIEF_WARN ? '#ff7a63' : '';
+    this.#buildHotbar();
+    this.setShards(0, 8);
+    this.setMischief(0);
+    this.setScore(0);
+    this.setInventory({});
   }
 
-  toast(message, kind = '') {
-    const toast = $('toast');
-    toast.textContent = message;
-    toast.className = `show${kind ? ` ${kind}` : ''}`;
+  #buildHotbar() {
+    this.hotbar.replaceChildren();
+    HOTBAR.forEach((id, index) => {
+      const info = BLOCKS[id];
+      const slot = document.createElement('button');
+      slot.type = 'button';
+      slot.className = 'slot';
+      slot.dataset.id = String(id);
+      slot.setAttribute('aria-label', `${info.name}, key ${index + 1}`);
+      slot.innerHTML = `
+        <span class="slot-key">${index + 1}</span>
+        <span class="slot-swatch" style="--swatch:${info.color}">${info.glyph}</span>
+        <span class="slot-name">${info.name}</span>
+        <span class="slot-count" data-count>0</span>
+      `;
+      slot.addEventListener('click', () => {
+        if (this.onSelect) this.onSelect(id);
+        slot.blur();
+      });
+      this.hotbar.appendChild(slot);
+      this.slots.set(id, slot);
+    });
+    this.setSelected(HOTBAR[0]);
+  }
+
+  setSelected(id) {
+    this.selected = id;
+    for (const [slotId, slot] of this.slots) {
+      slot.classList.toggle('is-active', slotId === id);
+      slot.setAttribute('aria-pressed', slotId === id ? 'true' : 'false');
+    }
+    const info = BLOCKS[id];
+    if (this.itemName && info) this.itemName.textContent = info.name;
+  }
+
+  setInventory(counts) {
+    this.counts = counts;
+    for (const [id, slot] of this.slots) {
+      const count = counts[id] ?? 0;
+      const label = slot.querySelector('[data-count]');
+      if (label) label.textContent = String(count);
+      slot.classList.toggle('is-empty', count <= 0);
+    }
+  }
+
+  setShards(count, goal) {
+    if (this.shardCount) this.shardCount.textContent = String(count);
+    if (this.shardGoal) this.shardGoal.textContent = String(goal);
+    if (this.shardPips) {
+      while (this.pips.length < goal) {
+        const pip = document.createElement('i');
+        pip.className = 'pip';
+        this.shardPips.appendChild(pip);
+        this.pips.push(pip);
+      }
+      this.pips.forEach((pip, i) => pip.classList.toggle('is-lit', i < count));
+    }
+  }
+
+  setMischief(percent) {
+    const value = Math.max(0, Math.min(MISCHIEF_MAX, percent));
+    if (this.meterFill) this.meterFill.style.width = `${(value / MISCHIEF_MAX) * 100}%`;
+    if (this.mischiefValue) this.mischiefValue.textContent = `${Math.round(value)}%`;
+    if (this.meterPanel) {
+      this.meterPanel.classList.toggle('is-warn', value >= MISCHIEF_WARN * 0.8 && value < MISCHIEF_WARN);
+      this.meterPanel.classList.toggle('is-danger', value >= MISCHIEF_WARN);
+    }
+    if (this.meterNote) {
+      this.meterNote.textContent = value >= MISCHIEF_WARN ? 'One more bad break could end it' : 'Full meter ends the run';
+    }
+  }
+
+  setScore(score) {
+    if (this.scoreValue) this.scoreValue.textContent = String(score);
+  }
+
+  setTime(seconds) {
+    if (this.statTime) this.statTime.textContent = formatClock(seconds);
+  }
+
+  setCompass(bearing, distance) {
+    if (this.compassArrow) this.compassArrow.style.transform = `rotate(${bearing}deg)`;
+    if (this.compassText) {
+      this.compassText.textContent = distance == null ? 'All shards recovered' : `Shard ${Math.max(1, Math.round(distance))} m away`;
+    }
+  }
+
+  toast(message, tone = 'info') {
+    if (!this.toastEl) return;
+    this.toastEl.textContent = message;
+    this.toastEl.className = `toast is-visible tone-${tone}`;
     clearTimeout(this.toastTimer);
     this.toastTimer = setTimeout(() => {
-      toast.className = kind;
+      this.toastEl.className = 'toast';
     }, 2400);
   }
 
-  dim(shouldDim) {
-    this.hud.classList.toggle('dim', shouldDim);
+  setLoading(percent) {
+    if (this.loadPct) this.loadPct.textContent = `${Math.round(percent)}%`;
+    if (this.loading) this.loading.hidden = false;
+    if (this.primary) this.primary.hidden = true;
   }
 
-  /** kind: 'title' | 'paused' | 'won' | 'lost' */
-  setOverlay(kind, quest = null) {
-    const copy = kind === 'title' ? TITLE_COPY : COPY[kind];
-    if (!copy) return;
-    this.overlay.dataset.kind = kind;
-    this.overlay.classList.remove('hidden');
-    $('overlay-eyebrow').textContent = copy.eyebrow;
-    $('overlay-title').innerHTML = copy.title;
-    $('overlay-lede').textContent = copy.lede;
-    $('overlay-footnote').textContent = copy.footnote;
-    $('play-button').hidden = false;
-    $('play-button').textContent = copy.button;
-    $('loading').hidden = true;
-    $('twist-cards').hidden = kind !== 'title';
-    $('stats-row').hidden = kind === 'title' || kind === 'paused';
+  setReady() {
+    if (this.loading) this.loading.hidden = true;
+    if (this.primary) this.primary.hidden = false;
+  }
 
-    if (quest && (kind === 'won' || kind === 'lost')) {
-      $('stat-shards').textContent = `${quest.shards} / ${quest.goal}`;
-      $('stat-score').textContent = String(quest.score);
-      $('stat-time').textContent = quest.clock;
+  setHotbarVisible(visible) {
+    if (this.root) this.root.classList.toggle('is-hidden', !visible);
+  }
+
+  #setStats(data) {
+    if (!this.stats) return;
+    const active = data && (data.mode === 'won' || data.mode === 'lost' || data.mode === 'paused');
+    this.stats.hidden = !active;
+    if (!active) return;
+    if (this.statShards) this.statShards.textContent = `${data.shards ?? 0} / ${data.goal ?? data.shardGoal ?? 8}`;
+    if (this.statScore) this.statScore.textContent = String(data.score);
+    if (this.statTime) this.statTime.textContent = formatClock(data.elapsed ?? 0);
+    if (this.statMined) this.statMined.textContent = String(data.mined ?? 0);
+    if (this.statPlaced) this.statPlaced.textContent = String(data.placed ?? 0);
+  }
+
+  /** Show a screen. `data` is the current run's numbers, used by pause/win/loss and the title. */
+  show(mode, data = {}) {
+    this.lastMode = mode;
+    const overlay = this.overlay;
+    const playable = mode === 'title';
+    const paused = mode === 'paused';
+    const won = mode === 'won';
+    const lost = mode === 'lost';
+
+    overlay.classList.toggle('is-open', true);
+    this.panel.className = `panel overlay-panel is-${mode}`;
+    this.setHotbarVisible(false);
+    this.#setStats({ ...data, mode });
+
+    if (this.cards) this.cards.hidden = !playable;
+    if (this.controls) this.controls.hidden = !playable && !paused;
+    if (this.loading) this.loading.hidden = !playable;
+
+    if (playable) {
+      this.eyebrow.textContent = 'A voxel mine with a temper';
+      this.title.innerHTML = 'Mischief <span>Mine</span>';
+      this.lede.textContent =
+        'Eight prism shards are buried in a floating island that does not want to give them up. About one block in three fights back. Build shelter, bank the shards, keep the mischief down.';
+      this.footnote.textContent = 'Dig for eight shards · full mischief ends the run · building counts';
+      if (this.primary) {
+        this.primary.hidden = false;
+        this.primary.textContent = 'Enter the mine';
+      }
+    } else if (paused) {
+      this.eyebrow.textContent = 'Paused';
+      this.title.innerHTML = 'The mine <span>waits</span>';
+      this.lede.textContent = 'Rock still creaks around you. Step back in when you are ready — the meter does not drain on its own.';
+      this.footnote.textContent = 'Esc releases the pointer · R restarts · M mutes';
+      if (this.primary) {
+        this.primary.hidden = false;
+        this.primary.textContent = 'Back into the mine';
+      }
+    } else if (won) {
+      this.eyebrow.textContent = 'Run complete';
+      this.title.innerHTML = 'The mine is <span>quiet</span>';
+      this.lede.textContent = data.ending || 'Eight shards banked. The tunnels settle and the island holds still.';
+      this.footnote.textContent = 'R digs a fresh mine';
+      if (this.primary) {
+        this.primary.hidden = false;
+        this.primary.textContent = 'Dig a fresh mine';
+      }
+    } else if (lost) {
+      this.eyebrow.textContent = 'Run over';
+      this.title.innerHTML = 'Mischief <span>won</span>';
+      this.lede.textContent = data.ending || 'The meter filled and the tunnels folded shut behind you.';
+      this.footnote.textContent = 'The island reshapes differently every run';
+      if (this.primary) {
+        this.primary.hidden = false;
+        this.primary.textContent = 'Try a new mine';
+      }
     }
-    this.dim(kind !== 'won' && kind !== 'lost' ? true : false);
+
+    if (playable && data.loading) {
+      this.primary.hidden = true;
+      if (this.loading) this.loading.hidden = false;
+    }
   }
 
-  hideOverlay() {
-    this.overlay.classList.add('hidden');
-    this.dim(false);
-  }
-
-  setLoading(fraction) {
-    $('play-button').hidden = true;
-    $('loading').hidden = false;
-    $('load-pct').textContent = `${Math.round(fraction * 100)}%`;
-  }
-
-  loadingDone() {
-    $('loading').hidden = true;
-    $('play-button').hidden = false;
-    this.setOverlay('title');
-  }
-
-  setButtonLabel(label) {
-    $('play-button').textContent = label;
+  hide() {
+    this.lastMode = 'playing';
+    if (this.overlay) this.overlay.classList.remove('is-open');
+    this.setHotbarVisible(true);
   }
 }

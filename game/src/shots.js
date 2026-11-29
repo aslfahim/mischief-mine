@@ -1,271 +1,169 @@
-// Screenshot staging: ?shot=start|play|build|end&seed=N builds a scene from the real game and leaves
-// it paused for a moment so a browser can capture it. Every capture is a real render of this code.
+// Screenshot staging. `?shot=start|play|build|end&seed=N` builds one of four readable scenes from the
+// game's own pieces (a shelter beside a fresh commotion, a tower of carried blocks, a finished run,
+// the title over the island) and leaves the camera pointed at it. main.js sets window.__shotReady
+// once the scene has rendered a couple of frames.
 
-import { BLOCK, HOTBAR, PLAYER, STARTING_BLOCKS } from './settings.js';
+import { BLOCK, HOTBAR, PLAYER } from './settings.js';
 import { MODE } from './quest.js';
 
-function flatSpot(world, span = 9) {
-  const edge = Math.floor(world.surface.length ** 0.5);
-  const centre = Math.floor(edge / 2);
-  const half = Math.floor(span / 2);
-  for (let ring = 0; ring < 20; ring++) {
-    for (let dz = -ring; dz <= ring; dz++) {
-      for (let dx = -ring; dx <= ring; dx++) {
-        if (Math.max(Math.abs(dx), Math.abs(dz)) !== ring) continue;
-        const cx = centre + dx * 3;
-        const cz = centre + dz * 3;
-        if (cx < half + 4 || cz < half + 4 || cx > edge - half - 5 || cz > edge - half - 5) continue;
-        let min = Infinity;
-        let max = -Infinity;
-        let clear = true;
-        for (let z = -half; z <= half && clear; z++) {
-          for (let x = -half; x <= half; x++) {
-            const h = world.surfaceY(cx + x, cz + z);
-            min = Math.min(min, h);
-            max = Math.max(max, h);
-            if (max - min > 1) { clear = false; break; }
-            for (let y = h + 1; y <= h + 6; y++) {
-              if (world.get(cx + x, y, cz + z) !== BLOCK.AIR) { clear = false; break; }
-            }
-          }
-        }
-        if (clear && max - min <= 1) return { x: cx, z: cz, ground: max };
+function carve(world, x, y, z) {
+  const id = world.get(x, y, z);
+  if (id === BLOCK.SHARD || id === BLOCK.WARDEN || id === BLOCK.AIR) return false;
+  return world.set(x, y, z, BLOCK.AIR);
+}
+
+function put(world, x, y, z, id) {
+  if (!world.inside(x, y, z)) return false;
+  if (world.get(x, y, z) !== BLOCK.AIR) return false;
+  world.set(x, y, z, id);
+  return true;
+}
+
+function aimAt(avatar, eyeY, tx, ty, tz) {
+  const dx = tx - avatar.position.x;
+  const dz = tz - avatar.position.z;
+  const dy = ty - (avatar.position.y + eyeY);
+  avatar.yaw = Math.atan2(-dx, -dz);
+  avatar.pitch = Math.atan2(dy, Math.hypot(dx, dz));
+}
+
+function shelter(world, x, z) {
+  const ground = world.topSolidY(x, z);
+  if (ground < 1) return { x, y: 10, z, placed: 0 };
+  const base = ground + 1;
+  let placed = 0;
+
+  // Hollow the inside first, then wall it in with a doorway facing the camera.
+  for (let ix = 1; ix <= 3; ix++) {
+    for (let iz = 1; iz <= 3; iz++) {
+      for (let iy = 0; iy < 3; iy++) carve(world, x + ix, base + iy, z + iz);
+    }
+  }
+  for (let ix = 0; ix <= 4; ix++) {
+    for (let iz = 0; iz <= 4; iz++) {
+      const edge = ix === 0 || ix === 4 || iz === 0 || iz === 4;
+      if (!edge) continue;
+      if (iz === 4 && ix === 2) continue; // doorway
+      for (let iy = 0; iy < 3; iy++) {
+        if (put(world, x + ix, base + iy, z + iz, iy === 2 ? BLOCK.AMBERWOOD : BLOCK.LOAM)) placed++;
       }
     }
   }
-  return { x: centre, z: centre, ground: world.surfaceY(centre, centre) };
+  for (let ix = 0; ix <= 4; ix++) {
+    for (let iz = 0; iz <= 4; iz++) {
+      if (put(world, x + ix, base + 3, z + iz, BLOCK.CANOPY)) placed++;
+    }
+  }
+  return { x: x + 2, y: base + 1, z: z + 2, placed };
 }
 
-/** Clear the camp's airspace so the staged camera, shelter and effects are never inside a tree. */
-function clearCamp(world, cx, cz, ground) {
-  for (let z = -4; z <= 14; z++) {
-    for (let x = -10; x <= 10; x++) {
-      for (let y = ground + 1; y <= ground + 13; y++) {
-        if (world.get(cx + x, y, cz + z) !== BLOCK.AIR) world.set(cx + x, y, cz + z, BLOCK.AIR, false);
+function tower(world, x, z, height) {
+  const base = world.topSolidY(x, z) + 1;
+  if (base < 1) return { x, y: 10, z, placed: 0, top: 10 };
+  let placed = 0;
+  for (let h = 0; h < height; h++) {
+    const radius = Math.max(0, 2 - Math.floor(h / 3));
+    for (let ox = -radius; ox <= radius; ox++) {
+      for (let oz = -radius; oz <= radius; oz++) {
+        if (Math.abs(ox) === radius && Math.abs(oz) === radius && radius > 0) continue;
+        const id = h % 4 === 3 ? BLOCK.CHALK : h % 5 === 0 ? BLOCK.AMBERWOOD : BLOCK.SLATE;
+        if (put(world, x + ox, base + h, z + oz, id)) placed++;
       }
     }
   }
-}
-
-function clearColumn(world, x, z) {
-  const top = world.surfaceY(x, z);
-  for (let y = top + 1; y < top + 7; y++) world.set(x, y, z, BLOCK.AIR, false);
-}
-
-/** A squat chalk-and-slate shelter facing +z, with a doorway and one glowing window. */
-function buildShelter(world, cx, cz, ground, { height = 3, roof = BLOCK.CANOPY, wall = BLOCK.CHALK } = {}) {
-  for (let z = -2; z <= 2; z++) {
-    for (let x = -2; x <= 2; x++) {
-      world.set(cx + x, ground, cz + z, BLOCK.SHALE, false);
-      for (let y = 1; y <= height; y++) world.set(cx + x, ground + y, cz + z, BLOCK.AIR, false);
+  // A little landing at the top so it reads as built, not natural.
+  for (let ox = -1; ox <= 1; ox++) {
+    for (let oz = -1; oz <= 1; oz++) {
+      if (put(world, x + ox, base + height, z + oz, BLOCK.CANOPY)) placed++;
     }
   }
-
-  for (let y = 1; y <= height; y++) {
-    for (let x = -2; x <= 2; x++) {
-      world.set(cx + x, ground + y, cz - 2, wall, false);
-      const front = Math.abs(x) === 2 ? BLOCK.AMBERWOOD : wall;
-      world.set(cx + x, ground + y, cz + 2, front, false);
-    }
-    for (let z = -1; z <= 1; z++) {
-      world.set(cx - 2, ground + y, cz + z, wall, false);
-      world.set(cx + 2, ground + y, cz + z, wall, false);
-    }
-  }
-
-  // Doorway in the middle of the front, and a glowing shard set into the wall beside it.
-  for (let y = 1; y <= 2; y++) world.set(cx, ground + y, cz + 2, BLOCK.AIR, false);
-  world.set(cx + 2, ground + 2, cz + 2, BLOCK.PRISM, false);
-  world.set(cx - 2, ground + 2, cz + 2, BLOCK.AIR, false);
-
-  for (let z = -3; z <= 3; z++) {
-    for (let x = -3; x <= 3; x++) {
-      if (Math.abs(x) === 3 && Math.abs(z) === 3) continue;
-      world.set(cx + x, ground + height + 1, cz + z, roof, false);
-    }
-  }
-  world.set(cx, ground + height + 2, cz, BLOCK.CANOPY, false);
-}
-
-/** A thin lookout tower of shale and amberwood with a canopy roof. */
-function buildTower(world, cx, cz, ground) {
-  for (let y = 0; y <= 8; y++) {
-    world.set(cx - 1, ground + y, cz - 1, y % 3 === 0 ? BLOCK.AMBERWOOD : BLOCK.SHALE, false);
-    world.set(cx + 1, ground + y, cz - 1, y % 3 === 0 ? BLOCK.AMBERWOOD : BLOCK.SHALE, false);
-    world.set(cx - 1, ground + y, cz + 1, y % 3 === 0 ? BLOCK.AMBERWOOD : BLOCK.SHALE, false);
-    world.set(cx + 1, ground + y, cz + 1, y % 3 === 0 ? BLOCK.AMBERWOOD : BLOCK.SHALE, false);
-  }
-  for (let y = 0; y <= 2; y++) {
-    for (let x = -1; x <= 1; x++) world.set(cx + x, ground + y, cz - 1, BLOCK.SHALE, false);
-    world.set(cx - 1, ground + y, cz, BLOCK.SHALE, false);
-  }
-  for (let y = 0; y <= 1; y++) world.set(cx + 1, ground + 5 + y, cz - 1, BLOCK.PRISM, false);
-  for (let z = -2; z <= 2; z++) {
-    for (let x = -2; x <= 2; x++) {
-      world.set(cx + x, ground + 9, cz + z, BLOCK.CANOPY, false);
-    }
-  }
-  world.set(cx, ground + 10, cz, BLOCK.AMBERWOOD, false);
-}
-
-function stage() {
-  return {
-    mode: MODE.PLAYING,
-    shards: 0,
-    mischief: 0,
-    blocksMined: 0,
-    blocksPlaced: 0,
-    time: 0,
-  };
-}
-
-function applyQuest(quest, state) {
-  quest.reset();
-  quest.mode = state.mode;
-  quest.shards = state.shards;
-  quest.mischief = state.mischief;
-  quest.blocksMined = state.blocksMined;
-  quest.blocksPlaced = state.blocksPlaced ?? 0;
-  quest.time = state.time;
-}
-
-function inventoryFrom(list) {
-  const inventory = {};
-  for (const [id, amount] of list) inventory[id] = amount;
-  return inventory;
-}
-
-function faceCamera(ctx, yaw, pitch = -0.08) {
-  ctx.avatar.yaw = yaw;
-  ctx.avatar.pitch = pitch;
-  ctx.applyCamera();
-}
-
-function faceTarget(ctx, target) {
-  const eye = ctx.avatar.eyePos;
-  const dx = target.x - eye.x;
-  const dz = target.z - eye.z;
-  const dy = target.y - eye.y;
-  const yaw = Math.atan2(-dx, -dz);
-  const pitch = Math.atan2(dy, Math.hypot(dx, dz));
-  faceCamera(ctx, yaw, pitch);
-}
-
-function stand(ctx, x, y, z) {
-  ctx.avatar.pos.set(x, y, z);
-  ctx.avatar.vel.set(0, 0, 0);
-  ctx.avatar.eyePos.set(x, y + PLAYER.eye, z);
-}
-
-/** Put the avatar's feet on open ground near a column, clearing headroom first. */
-function standNear(ctx, x, z, ground) {
-  for (let y = ground + 1; y < ground + 4; y++) {
-    ctx.world.set(x, y, z, BLOCK.AIR, false);
-  }
-  stand(ctx, x + 0.5, ground + 1.02, z + 0.5);
+  return { x, y: base, z, placed, top: base + height };
 }
 
 export function stageShot(name, ctx) {
-  const { world, quest, hud, mischief, avatar } = ctx;
-  const spot = flatSpot(world);
-  const ground = spot.ground;
-  const baseX = spot.x;
-  const baseZ = spot.z;
-  clearCamp(world, baseX, baseZ, ground);
+  if (!name) return false;
+  const { world, avatar, quest, hud, mischief, camera } = ctx;
+  if (!world || !avatar || !quest) return false;
 
-  ctx.inventory = inventoryFrom(STARTING_BLOCKS);
-  ctx.hud.setGoal(quest.goal);
-  ctx.hud.setInventory(ctx.inventory);
-  ctx.hud.hideOverlay();
-  ctx.hud.dim(false);
-  hud.select(0);
+  const midpoint = Math.floor(world.size / 2);
+  const spawn = world.spawnPoint();
+  const sx = Math.floor(spawn.x);
+  const sz = Math.floor(spawn.z);
+  const surface = world.topSolidY(sx, sz) + 1;
 
   if (name === 'start') {
-    applyQuest(quest, { ...stage(), mode: MODE.TITLE, time: 0 });
-    for (let y = ground + 1; y < ground + 4; y++) world.set(baseX, y, baseZ + 9, BLOCK.AIR, false);
-    stand(ctx, baseX + 0.5, ground + 1.02, baseZ + 9.5);
-    faceCamera(ctx, Math.PI * 0.05, 0.02);
-    hud.setOverlay('title');
-    world.buildChunk(0, 0);
-    ctx.syncAuras();
-    ctx.refreshHud();
+    quest.reset();
+    avatar.position.set(midpoint - 58, surface + 32, midpoint + 64);
+    aimAt(avatar, PLAYER.eye, midpoint - 2, surface - 8, midpoint);
+    hud.show(MODE.TITLE, { loading: false });
+    hud.setReady();
+    hud.setShards(0, quest.shardGoal);
+    hud.setMischief(0);
+    hud.setScore(0);
   } else if (name === 'play') {
-    buildShelter(world, baseX, baseZ, ground);
-    // A shallow dig in front of the camp reveals a pair of shards so the goal is visible.
-    for (let z = -1; z <= 1; z++) {
-      for (let x = -1; x <= 1; x++) {
-        for (let y = ground - 2; y < ground; y++) world.set(baseX - 4 + x, y, baseZ + 6 + z, BLOCK.AIR, false);
+    quest.begin();
+    const house = shelter(world, sx + 3, sz - 7);
+    quest.placed += house.placed;
+
+    // A fresh hole beside the shelter with the twist still in the air.
+    for (let ox = 0; ox < 5; ox++) {
+      for (let oz = 0; oz < 4; oz++) {
+        for (let oy = 0; oy < 3; oy++) carve(world, sx + 8 + ox, surface - oy, sz + 2 + oz);
       }
     }
-    world.set(baseX - 4, ground - 2, baseZ + 6, BLOCK.PRISM, false);
-    world.set(baseX - 5, ground - 2, baseZ + 7, BLOCK.PRISM, false);
-    world.set(baseX - 3, ground - 1, baseZ + 5, BLOCK.PRISM, false);
-    world.shards.push(
-      { x: baseX - 4, y: ground - 2, z: baseZ + 6 },
-      { x: baseX - 5, y: ground - 2, z: baseZ + 7 },
-      { x: baseX - 3, y: ground - 1, z: baseZ + 5 },
-    );
-    const standZ = baseZ + 10;
-    standNear(ctx, baseX, standZ, world.surfaceY(baseX, standZ));
-    faceTarget(ctx, { x: baseX + 0.5, y: ground + 1.8, z: baseZ });
-    applyQuest(quest, { ...stage(), shards: 3, mischief: 46, blocksMined: 17, time: 96 });
-    ctx.inventory = inventoryFrom([
-      [BLOCK.LOAM, 9], [BLOCK.SLATE, 5], [BLOCK.CHALK, 2], [BLOCK.AMBERWOOD, 3], [BLOCK.CANOPY, 1], [BLOCK.SHALE, 6],
-    ]);
-    mischief.force('burst', baseX + 1, ground + 1, baseZ + 4, BLOCK.SLATE, avatar.pos);
-    mischief.force('bounce', baseX - 6, ground + 4, baseZ + 3, BLOCK.CHALK, avatar.pos);
-    for (let i = 0; i < 6; i++) mischief.update(0.045);
-    hud.toast('The Slate burst into angry little cubes!', 'burst');
+    mischief.play('bounce', BLOCK.SLATE, sx + 9, surface + 1, sz + 3);
+    mischief.play('burst', BLOCK.LOAM, sx + 11, surface, sz + 4);
+    mischief.play('warp', BLOCK.CHALK, sx + 10, surface - 1, sz + 5);
+
+    quest.mined = 27;
+    quest.shards = 3;
+    quest.addMischief(52);
+    avatar.position.set(house.x - 8.5, surface + 2.4, house.z + 10.5);
+    aimAt(avatar, PLAYER.eye, house.x + 1, house.y + 0.8, house.z);
+    hud.hide();
+    hud.setShards(quest.shards, quest.shardGoal);
+    hud.setMischief(quest.mischief);
+    hud.setScore(quest.score);
+    hud.setInventory({ [BLOCK.LOAM]: 9, [BLOCK.SLATE]: 6, [BLOCK.CHALK]: 4, [BLOCK.AMBERWOOD]: 2, [BLOCK.CANOPY]: 3, [BLOCK.SHALE]: 1 });
+    hud.setSelected(HOTBAR[1]);
+    hud.setCompass(38, 14);
+    hud.toast('Warp! It planted itself across the valley.', 'bad');
   } else if (name === 'build') {
-    buildTower(world, baseX, baseZ, ground);
-    buildShelter(world, baseX + 5, baseZ + 1, ground, { height: 2, wall: BLOCK.SLATE });
-    const standX = baseX - 4;
-    const standZ = baseZ + 8;
-    standNear(ctx, standX, standZ, world.surfaceY(standX, standZ));
-    faceTarget(ctx, { x: baseX + 0.5, y: ground + 5, z: baseZ });
-    applyQuest(quest, { ...stage(), shards: 6, mischief: 68, blocksMined: 31, blocksPlaced: 24, time: 188 });
-    ctx.inventory = inventoryFrom([
-      [BLOCK.LOAM, 4], [BLOCK.SLATE, 2], [BLOCK.CHALK, 0], [BLOCK.AMBERWOOD, 5], [BLOCK.CANOPY, 7], [BLOCK.SHALE, 9],
-    ]);
-    hud.toast('Shale brick placed \u2014 the mine lets you build in peace.', 'shard');
+    quest.begin();
+    const built = tower(world, sx + 6, sz - 9, 7);
+    quest.placed += built.placed;
+    quest.mined = 38;
+    quest.shards = 4;
+    quest.addMischief(22);
+    avatar.position.set(built.x - 8.5, Math.max(built.y, world.topSolidY(built.x - 8, built.z) + 1), built.z + 8.5);
+    aimAt(avatar, PLAYER.eye, built.x, built.y + 4, built.z);
+    hud.hide();
+    hud.setShards(quest.shards, quest.shardGoal);
+    hud.setMischief(quest.mischief);
+    hud.setScore(quest.score);
+    hud.setInventory({ [BLOCK.LOAM]: 5, [BLOCK.SLATE]: 2, [BLOCK.CHALK]: 3, [BLOCK.AMBERWOOD]: 1, [BLOCK.CANOPY]: 2, [BLOCK.SHALE]: 0 });
+    hud.setSelected(HOTBAR[2]);
+    hud.setCompass(12, 8);
+    hud.toast('Every block you place counts toward the score.', 'good');
   } else if (name === 'end') {
-    buildShelter(world, baseX, baseZ, ground);
-    for (let i = 0; i < 7; i++) {
-      world.set(baseX - 2 + (i % 3), ground + 1 + (i % 2), baseZ + 2, BLOCK.AIR, false);
-      world.set(baseX + 2, ground + 1 + (i % 3), baseZ - 1 + (i % 2), BLOCK.AIR, false);
-    }
-    const standX = baseX + 1;
-    const standZ = baseZ + 8;
-    standNear(ctx, standX, standZ, world.surfaceY(standX, standZ));
-    faceTarget(ctx, { x: baseX + 0.5, y: ground + 1.8, z: baseZ + 1 });
-    applyQuest(quest, { ...stage(), mode: MODE.LOST, shards: 2, mischief: 100, blocksMined: 23, time: 214 });
-    ctx.inventory = inventoryFrom([
-      [BLOCK.LOAM, 1], [BLOCK.SLATE, 0], [BLOCK.CHALK, 0], [BLOCK.AMBERWOOD, 0], [BLOCK.CANOPY, 0], [BLOCK.SHALE, 1],
-    ]);
-    mischief.force('burst', baseX + 0.5, ground + 2, baseZ + 2.5, BLOCK.SLATE, avatar.pos);
-    mischief.force('burst', baseX - 2.5, ground + 2.4, baseZ + 3, BLOCK.CHALK, avatar.pos);
-    for (let i = 0; i < 5; i++) mischief.update(0.05);
-    hud.toast('The mine\u2019s mischief is overflowing\u2026', 'burst');
-    hud.setOverlay('lost', quest);
+    quest.begin();
+    quest.mined = 58;
+    quest.placed = 24;
+    quest.shards = 5;
+    quest.elapsed = 263;
+    quest.addMischief(100);
+    quest.ending = 'The mischief boiled over and the tunnels closed for good.';
+    avatar.position.set(midpoint - 18, surface + 12, midpoint + 22);
+    aimAt(avatar, PLAYER.eye, midpoint, surface, midpoint);
+    hud.show(MODE.LOST, quest);
+    hud.setShards(quest.shards, quest.shardGoal);
+    hud.setMischief(100);
+    hud.setScore(quest.score);
   } else {
     return false;
   }
 
-  // Rebuild only the chunks the staging touched, then bring the auras and HUD up to date.
-  for (let cz = 0; cz < world.surface.length ** 0.5; cz += 16) {
-    for (let cx = 0; cx < world.surface.length ** 0.5; cx += 16) {
-      world.buildChunk(Math.floor(cx / 16), Math.floor(cz / 16));
-    }
-  }
-  ctx.applyCamera();
-  ctx.refreshHud();
-  hud.setInventory(ctx.inventory);
-
-  if (name !== 'start' && name !== 'end') {
-    hud.hideOverlay();
-    hud.select(0);
-  } else if (name === 'start') {
-    hud.dim(true);
-  }
+  world.rebuildDirty(9999);
+  avatar.syncCamera(camera);
   return true;
 }

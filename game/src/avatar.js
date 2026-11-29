@@ -1,152 +1,167 @@
-// The player's body and camera rig: a 1.78-block capsule that walks, sprints, jumps and is stopped
-// by the voxels it would otherwise walk through.
+// The body you walk the mine with: a first-person capsule-ish box, velocity with a little inertia,
+// gravity, coyote-time jumps, and axis-by-axis collision that keeps you from clipping through rock.
+// It owns yaw and pitch; the camera is simply told where the eyes ended up each frame.
 
 import * as THREE from 'three';
 import { COYOTE_TIME, LOOK_SENSITIVITY, PLAYER, WORLD } from './settings.js';
 
-const EPS = 1e-4;
-
 export class Avatar {
   constructor(world) {
     this.world = world;
-    this.pos = new THREE.Vector3();
-    this.vel = new THREE.Vector3();
-    this.eyePos = new THREE.Vector3();
-    this.yaw = 0.6;
-    this.pitch = -0.1;
-    this.onGround = false;
-    this.walking = false;
-    this.sprinting = false;
-    this.bob = 0;
-    this.bobPhase = 0;
-    this.airTime = 0;
-    this.spawn();
+    this.position = world.spawnPoint();
+    this.velocity = new THREE.Vector3();
+    this.yaw = Math.PI * 0.25;
+    this.pitch = -0.08;
+    this.onGround = true;
+    this.coyote = COYOTE_TIME;
+    this.eyePosition = new THREE.Vector3();
   }
 
-  /** Place the body on the highest solid block near the middle of the island. */
-  spawn() {
-    const cx = Math.floor(WORLD.size / 2);
-    const cz = Math.floor(WORLD.size / 2);
-    let best = null;
-    for (let radius = 0; radius < 10 && !best; radius++) {
-      for (let dz = -radius; dz <= radius && !best; dz++) {
-        for (let dx = -radius; dx <= radius; dx++) {
-          const x = cx + dx;
-          const z = cz + dz;
-          const top = this.world.surfaceY(x, z);
-          if (top < 4) continue;
-          const head = this.world.get(x, top + 1, z);
-          const head2 = this.world.get(x, top + 2, z);
-          if (head === 0 && head2 === 0) {
-            best = { x: x + 0.5, y: top + 1.02, z: z + 0.5 };
-            break;
-          }
-        }
-      }
-    }
-    const point = best ?? { x: cx + 0.5, y: this.world.surfaceY(cx, cz) + 1.02, z: cz + 0.5 };
-    this.pos.set(point.x, point.y, point.z);
-    this.vel.set(0, 0, 0);
-    this.eyePos.set(this.pos.x, this.pos.y + PLAYER.eye, this.pos.z);
+  respawn(world = this.world) {
+    this.world = world;
+    this.position.copy(world.spawnPoint());
+    this.velocity.set(0, 0, 0);
+    this.yaw = Math.PI * 0.25;
+    this.pitch = -0.08;
+    this.onGround = true;
+    this.coyote = COYOTE_TIME;
   }
 
-  look(dx, dy, sensitivity = LOOK_SENSITIVITY) {
-    this.yaw -= dx * sensitivity;
-    this.pitch -= dy * sensitivity;
-    this.pitch = Math.max(-1.52, Math.min(1.52, this.pitch));
+  look(dx, dy) {
+    this.yaw -= dx * LOOK_SENSITIVITY;
+    this.pitch -= dy * LOOK_SENSITIVITY;
+    const limit = Math.PI / 2 - 0.02;
+    if (this.pitch > limit) this.pitch = limit;
+    if (this.pitch < -limit) this.pitch = -limit;
     if (this.yaw > Math.PI) this.yaw -= Math.PI * 2;
     if (this.yaw < -Math.PI) this.yaw += Math.PI * 2;
   }
 
-  update(dt, input) {
-    let moveX = 0;
-    let moveZ = 0;
-    if (input.forward) { moveX -= Math.sin(this.yaw); moveZ -= Math.cos(this.yaw); }
-    if (input.back) { moveX += Math.sin(this.yaw); moveZ += Math.cos(this.yaw); }
-    if (input.left) { moveX -= Math.cos(this.yaw); moveZ += Math.sin(this.yaw); }
-    if (input.right) { moveX += Math.cos(this.yaw); moveZ -= Math.sin(this.yaw); }
+  forwardVector(out = new THREE.Vector3()) {
+    return out.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+  }
 
-    const length = Math.hypot(moveX, moveZ);
-    if (length > 0) {
-      moveX /= length;
-      moveZ /= length;
-    }
-    this.walking = length > 0;
-    this.sprinting = !!input.sprint && this.walking;
+  /** Walk direction in world space, ignoring pitch, for the compass and the HUD. */
+  heading() {
+    const deg = (-this.yaw * 180) / Math.PI;
+    return ((deg % 360) + 360) % 360;
+  }
 
-    const speed = this.sprinting ? PLAYER.sprint : PLAYER.walk;
-    const control = this.onGround ? 13 : 4;
-    const blend = Math.min(1, control * dt);
-    this.vel.x += (moveX * speed - this.vel.x) * blend;
-    this.vel.z += (moveZ * speed - this.vel.z) * blend;
+  update(dt, keys) {
+    const world = this.world;
+    const speed = keys.sprint ? PLAYER.sprint : PLAYER.walk;
+    const sin = Math.sin(this.yaw);
+    const cos = Math.cos(this.yaw);
 
-    // Coyote time: a jump pressed just after stepping off an edge still fires, so walking off a
-    // terrace is forgiving instead of a free fall.
-    if (input.jump && (this.onGround || this.airTime <= COYOTE_TIME)) {
-      this.vel.y = PLAYER.jump;
+    let ix = 0;
+    let iz = 0;
+    if (keys.forward) iz -= 1;
+    if (keys.back) iz += 1;
+    if (keys.left) ix -= 1;
+    if (keys.right) ix += 1;
+
+    const wishX = -sin * -iz + cos * ix;
+    const wishZ = -cos * -iz - sin * ix;
+    const wishLength = Math.hypot(wishX, wishZ);
+    const targetX = wishLength > 0 ? (wishX / wishLength) * speed : 0;
+    const targetZ = wishLength > 0 ? (wishZ / wishLength) * speed : 0;
+
+    const accel = this.onGround ? 14 : 4.5;
+    const blend = Math.min(1, accel * dt);
+    this.velocity.x += (targetX - this.velocity.x) * blend;
+    this.velocity.z += (targetZ - this.velocity.z) * blend;
+
+    this.velocity.y -= PLAYER.gravity * dt;
+    if (this.velocity.y < -46) this.velocity.y = -46;
+
+    if (this.onGround) this.coyote = COYOTE_TIME;
+    else this.coyote = Math.max(0, this.coyote - dt);
+
+    if (keys.jump && this.coyote > 0) {
+      this.velocity.y = PLAYER.jump;
+      this.coyote = 0;
       this.onGround = false;
-      this.airTime = COYOTE_TIME + 1;
+      keys.jump = false;
     }
-    this.vel.y = Math.max(-42, this.vel.y - PLAYER.gravity * dt);
 
-    this.moveAxis('x', this.vel.x * dt);
-    this.moveAxis('z', this.vel.z * dt);
     this.onGround = false;
-    this.moveAxis('y', this.vel.y * dt);
-    this.airTime = this.onGround ? 0 : this.airTime + dt;
+    this.#sweep(this.velocity.x * dt, 0, 0);
+    this.#sweep(0, 0, this.velocity.z * dt);
+    this.#sweep(0, this.velocity.y * dt, 0, true);
 
-    const horizontal = Math.hypot(this.vel.x, this.vel.z);
-    if (this.onGround && horizontal > 0.5) {
-      this.bobPhase += dt * (this.sprinting ? 12 : 8.4);
-      this.bob += (Math.sin(this.bobPhase) * 0.032 - this.bob) * Math.min(1, dt * 16);
-    } else {
-      this.bob += (0 - this.bob) * Math.min(1, dt * 10);
+    // The island is a finite place: anything below it is the void.
+    if (this.position.y < -12) this.position.y = -12;
+
+    const limit = WORLD.size - PLAYER.halfWidth;
+    this.position.x = THREE.MathUtils.clamp(this.position.x, PLAYER.halfWidth, limit);
+    this.position.z = THREE.MathUtils.clamp(this.position.z, PLAYER.halfWidth, limit);
+  }
+
+  #sweep(dx, dy, dz, vertical = false) {
+    const distance = Math.abs(dx) + Math.abs(dy) + Math.abs(dz);
+    const steps = Math.max(1, Math.ceil(distance / 0.12));
+    const sx = dx / steps;
+    const sy = dy / steps;
+    const sz = dz / steps;
+    for (let i = 0; i < steps; i++) {
+      const next = this.position.clone();
+      next.x += sx;
+      next.y += sy;
+      next.z += sz;
+      if (this.#collides(next)) {
+        if (vertical) {
+          if (sy < 0) {
+            this.onGround = true;
+            this.velocity.y = 0;
+            // Gently rise until the feet are clear of the block we just met.
+            for (let lift = 0; lift < 1.2; lift += 0.04) {
+              next.y = this.position.y + lift;
+              if (!this.#collides(next)) {
+                this.position.y = next.y;
+                break;
+              }
+            }
+          } else {
+            this.velocity.y = 0;
+          }
+        } else if (sx !== 0) {
+          this.velocity.x = 0;
+        } else if (sz !== 0) {
+          this.velocity.z = 0;
+        }
+        return;
+      }
+      this.position.copy(next);
     }
-
-    this.eyePos.set(this.pos.x, this.pos.y + PLAYER.eye + this.bob, this.pos.z);
-    if (this.pos.y < -8) this.spawn();
   }
 
-  bounds() {
-    return {
-      minX: this.pos.x - PLAYER.halfWidth,
-      maxX: this.pos.x + PLAYER.halfWidth,
-      minY: this.pos.y,
-      maxY: this.pos.y + PLAYER.height,
-      minZ: this.pos.z - PLAYER.halfWidth,
-      maxZ: this.pos.z + PLAYER.halfWidth,
-    };
-  }
-
-  moveAxis(axis, amount) {
-    if (amount === 0) return;
-    this.pos[axis] += amount;
-    const b = this.bounds();
-    if (!this.world.boxHits(b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ)) return;
-
-    // Movement per step is under a fifth of a block, so reverting the axis is enough: the body
-    // stops flush against the voxel and gravity settles it on the next step.
-    this.pos[axis] -= amount;
-    if (axis === 'y') {
-      if (amount < 0) this.onGround = true;
-      this.vel.y = 0;
-    } else {
-      this.vel[axis] = 0;
+  #collides(position) {
+    const hw = PLAYER.halfWidth;
+    const minX = Math.floor(position.x - hw + 0.001);
+    const maxX = Math.floor(position.x + hw - 0.001);
+    const minY = Math.floor(position.y + 0.001);
+    const maxY = Math.floor(position.y + PLAYER.height - 0.001);
+    const minZ = Math.floor(position.z - hw + 0.001);
+    const maxZ = Math.floor(position.z + hw - 0.001);
+    for (let y = minY; y <= maxY; y++) {
+      for (let z = minZ; z <= maxZ; z++) {
+        for (let x = minX; x <= maxX; x++) {
+          if (this.world.isSolid(x, y, z)) return true;
+        }
+      }
     }
+    return false;
   }
 
-  intersectsBlock(x, y, z) {
-    const b = this.bounds();
-    return b.maxX > x && b.minX < x + 1 && b.maxY > y && b.minY < y + 1 && b.maxZ > z && b.minZ < z + 1;
+  eye(out = this.eyePosition) {
+    return out.set(this.position.x, this.position.y + PLAYER.eye, this.position.z);
   }
 
-  /** The block under the crosshair, or null. */
-  aim(world, reach) {
-    const direction = new THREE.Vector3(
-      -Math.sin(this.yaw) * Math.cos(this.pitch),
-      Math.sin(this.pitch),
-      -Math.cos(this.yaw) * Math.cos(this.pitch),
-    );
-    return world.raycast(this.eyePos, direction, reach);
+  syncCamera(camera) {
+    camera.position.set(this.position.x, this.position.y + PLAYER.eye, this.position.z);
+    camera.rotation.order = 'YXZ';
+    camera.rotation.y = this.yaw;
+    camera.rotation.x = this.pitch;
+    camera.rotation.z = 0;
   }
 }

@@ -1,38 +1,33 @@
-// Every sound in the mine is synthesized with WebAudio at the moment it plays: no files, no network.
+// All sound is synthesised on the spot with the Web Audio API — there are no audio files in the
+// entry. The context is created on the first click so browsers allow it, and a master gain lets the
+// mute key silence everything without tearing the graph down.
 
-let audio = null;
+let context = null;
 let master = null;
-let limiter = null;
 let muted = false;
-let noise = null;
+const VOLUME = 0.3;
 
-function context() {
-  if (audio) return audio;
-  const Ctor = window.AudioContext || window.webkitAudioContext;
+function audio() {
+  if (typeof window === 'undefined') return null;
+  const Ctor = window.AudioContext ?? window.webkitAudioContext;
   if (!Ctor) return null;
-  audio = new Ctor();
-  master = audio.createGain();
-  master.gain.value = muted ? 0 : 0.45;
-  // A burst can stack a crunch and two tones; a gentle limiter keeps the sum from clipping.
-  limiter = audio.createDynamicsCompressor();
-  limiter.threshold.value = -8;
-  limiter.knee.value = 12;
-  limiter.ratio.value = 8;
-  limiter.attack.value = 0.003;
-  limiter.release.value = 0.18;
-  master.connect(limiter).connect(audio.destination);
-  return audio;
+  if (!context) {
+    context = new Ctor();
+    master = context.createGain();
+    master.gain.value = muted ? 0 : VOLUME;
+    master.connect(context.destination);
+  }
+  if (context.state === 'suspended') context.resume().catch(() => {});
+  return context;
 }
 
-/** Called from a click so the browser lets the mine make noise. */
 export function wakeAudio() {
-  const ctx = context();
-  if (ctx && ctx.state === 'suspended') ctx.resume();
+  audio();
 }
 
 export function toggleMute() {
   muted = !muted;
-  if (master && audio) master.gain.setTargetAtTime(muted ? 0 : 0.45, audio.currentTime, 0.03);
+  if (master) master.gain.value = muted ? 0 : VOLUME;
   return muted;
 }
 
@@ -40,89 +35,95 @@ export function isMuted() {
   return muted;
 }
 
-function noiseBuffer(ctx) {
-  if (noise) return noise;
-  const length = Math.floor(ctx.sampleRate * 0.7);
-  noise = ctx.createBuffer(1, length, ctx.sampleRate);
-  const channel = noise.getChannelData(0);
-  for (let i = 0; i < length; i++) channel[i] = Math.random() * 2 - 1;
-  return noise;
+function tone({ start, end = start, duration = 0.16, type = 'sine', gain = 0.35, delay = 0, curve = 'exp' }) {
+  const ac = audio();
+  if (!ac || !master || muted) return;
+  const t0 = ac.currentTime + delay;
+  const oscillator = ac.createOscillator();
+  const envelope = ac.createGain();
+  oscillator.type = type;
+  oscillator.frequency.setValueAtTime(Math.max(20, start), t0);
+  if (curve === 'exp') {
+    oscillator.frequency.exponentialRampToValueAtTime(Math.max(20, end), t0 + duration);
+  } else {
+    oscillator.frequency.linearRampToValueAtTime(Math.max(20, end), t0 + duration);
+  }
+  envelope.gain.setValueAtTime(0.0001, t0);
+  envelope.gain.exponentialRampToValueAtTime(gain, t0 + 0.012);
+  envelope.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+  oscillator.connect(envelope);
+  envelope.connect(master);
+  oscillator.start(t0);
+  oscillator.stop(t0 + duration + 0.03);
 }
 
-function tone(from, to, duration, { type = 'sine', gain = 0.1, delay = 0 } = {}) {
-  const ctx = context();
-  if (!ctx) return;
-  const start = ctx.currentTime + delay;
-  const osc = ctx.createOscillator();
-  const env = ctx.createGain();
-  osc.type = type;
-  osc.frequency.setValueAtTime(from, start);
-  if (to !== from) osc.frequency.exponentialRampToValueAtTime(Math.max(18, to), start + duration);
-  env.gain.setValueAtTime(0.0001, start);
-  env.gain.exponentialRampToValueAtTime(gain, start + Math.min(0.02, duration * 0.25));
-  env.gain.exponentialRampToValueAtTime(0.0001, start + duration);
-  osc.connect(env).connect(master);
-  osc.start(start);
-  osc.stop(start + duration + 0.05);
-}
-
-function crunch(duration, gain, cutoff, { delay = 0, type = 'lowpass' } = {}) {
-  const ctx = context();
-  if (!ctx) return;
-  const start = ctx.currentTime + delay;
-  const source = ctx.createBufferSource();
-  source.buffer = noiseBuffer(ctx);
-  const filter = ctx.createBiquadFilter();
+function noise({ duration = 0.18, gain = 0.4, cutoff = 1200, sweep = 400, delay = 0, type = 'lowpass' }) {
+  const ac = audio();
+  if (!ac || !master || muted) return;
+  const length = Math.max(1, Math.floor(ac.sampleRate * duration));
+  const buffer = ac.createBuffer(1, length, ac.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < length; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / length);
+  const source = ac.createBufferSource();
+  source.buffer = buffer;
+  const filter = ac.createBiquadFilter();
   filter.type = type;
-  filter.frequency.setValueAtTime(cutoff, start);
-  filter.Q.value = 0.8;
-  const env = ctx.createGain();
-  env.gain.setValueAtTime(gain, start);
-  env.gain.exponentialRampToValueAtTime(0.0001, start + duration);
-  source.connect(filter).connect(env).connect(master);
-  source.start(start, Math.random() * 0.3);
-  source.stop(start + duration + 0.05);
+  const t0 = ac.currentTime + delay;
+  filter.frequency.setValueAtTime(cutoff, t0);
+  filter.frequency.exponentialRampToValueAtTime(Math.max(80, sweep), t0 + duration);
+  const envelope = ac.createGain();
+  envelope.gain.setValueAtTime(gain, t0);
+  envelope.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+  source.connect(filter);
+  filter.connect(envelope);
+  envelope.connect(master);
+  source.start(t0);
 }
 
 export function sfxMine() {
-  crunch(0.1, 0.14, 820);
-  tone(105 + Math.random() * 25, 60, 0.11, { type: 'triangle', gain: 0.05 });
+  noise({ duration: 0.1, gain: 0.32, cutoff: 900, sweep: 240 });
+  tone({ start: 168, end: 96, duration: 0.12, type: 'triangle', gain: 0.18 });
 }
 
 export function sfxPlace() {
-  tone(230 + Math.random() * 30, 180, 0.07, { type: 'square', gain: 0.035 });
-  crunch(0.055, 0.06, 1500);
+  tone({ start: 420, end: 260, duration: 0.08, type: 'square', gain: 0.12 });
+  noise({ duration: 0.06, gain: 0.18, cutoff: 2000, sweep: 600 });
 }
 
 export function sfxBounce() {
-  tone(250, 690, 0.15, { type: 'sine', gain: 0.13 });
-  tone(700, 430, 0.09, { type: 'sine', gain: 0.04, delay: 0.1 });
+  tone({ start: 620, end: 190, duration: 0.26, type: 'triangle', gain: 0.26 });
+  tone({ start: 330, end: 130, duration: 0.3, type: 'sine', gain: 0.18, delay: 0.04 });
 }
 
 export function sfxBurst() {
-  crunch(0.4, 0.26, 650);
-  tone(150, 40, 0.38, { type: 'sine', gain: 0.15 });
-  tone(90, 55, 0.2, { type: 'square', gain: 0.03, delay: 0.02 });
+  noise({ duration: 0.34, gain: 0.5, cutoff: 1500, sweep: 150 });
+  tone({ start: 130, end: 46, duration: 0.32, type: 'sawtooth', gain: 0.2 });
 }
 
 export function sfxWarp() {
-  tone(1420, 210, 0.32, { type: 'sine', gain: 0.075 });
-  tone(900, 160, 0.27, { type: 'triangle', gain: 0.03, delay: 0.04 });
+  tone({ start: 190, end: 1500, duration: 0.22, type: 'sine', gain: 0.2 });
+  tone({ start: 1200, end: 300, duration: 0.24, type: 'triangle', gain: 0.14, delay: 0.06 });
+  noise({ duration: 0.16, gain: 0.16, cutoff: 3000, sweep: 1800, type: 'bandpass' });
 }
 
 export function sfxShard() {
-  [880, 1320, 1760].forEach((freq, i) => tone(freq, freq * 1.01, 0.18, { type: 'sine', gain: 0.07, delay: i * 0.055 }));
+  [660, 880, 1320].forEach((freq, i) => {
+    tone({ start: freq, end: freq * 1.01, duration: 0.22, type: 'triangle', gain: 0.2, delay: i * 0.06 });
+  });
 }
 
 export function sfxWin() {
-  [523, 659, 784, 1046].forEach((freq, i) => tone(freq, freq, 0.3, { type: 'triangle', gain: 0.09, delay: i * 0.12 }));
+  [523, 659, 784, 1047, 1319].forEach((freq, i) => {
+    tone({ start: freq, end: freq, duration: 0.34, type: 'triangle', gain: 0.18, delay: i * 0.1 });
+  });
 }
 
 export function sfxLose() {
-  tone(220, 70, 0.9, { type: 'sawtooth', gain: 0.06 });
-  crunch(0.8, 0.12, 380);
+  tone({ start: 240, end: 48, duration: 0.9, type: 'sawtooth', gain: 0.24 });
+  tone({ start: 120, end: 36, duration: 1.1, type: 'sine', gain: 0.2, delay: 0.1 });
+  noise({ duration: 0.8, gain: 0.22, cutoff: 800, sweep: 90 });
 }
 
 export function sfxClick() {
-  tone(540, 400, 0.05, { type: 'square', gain: 0.025 });
+  tone({ start: 460, end: 620, duration: 0.05, type: 'square', gain: 0.09 });
 }

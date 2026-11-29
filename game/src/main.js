@@ -1,8 +1,19 @@
-// Boot, input and the frame loop for Mischief Mine: shape the island, wire the keyboard and mouse,
-// run the mining/building rules, and hand the scene to shots.js when a screenshot is requested.
+// Mischief Mine's boot and frame loop. It builds the renderer, sky and lights, generates the island,
+// then owns the input plumbing (pointer lock, keys, mining and placing), the run's transitions
+// between title / play / pause / win / loss, and the staged screenshot modes.
 
 import * as THREE from 'three';
-import { BLOCK, BLOCKS, HOTBAR, HUES, MISCHIEF_GAIN, MINE_COOLDOWN, PLAYER, REACH, STARTING_BLOCKS, WORLD } from './settings.js';
+import {
+  BLOCK,
+  BLOCKS,
+  HOTBAR,
+  MISCHIEF_GAIN,
+  MINE_COOLDOWN,
+  PLAYER,
+  REACH,
+  STARTING_BLOCKS,
+  SKY,
+} from './settings.js';
 import { buildAtlas } from './atlas.js';
 import { makeNoise2D } from './rng.js';
 import { World } from './terrain.js';
@@ -12,596 +23,689 @@ import { Quest, MODE } from './quest.js';
 import { Hud } from './hud.js';
 import { stageShot } from './shots.js';
 import {
-  sfxBounce, sfxBurst, sfxClick, sfxLose, sfxMine, sfxPlace, sfxShard, sfxWarp, sfxWin, toggleMute, wakeAudio,
+  sfxBounce,
+  sfxBurst,
+  sfxClick,
+  sfxLose,
+  sfxMine,
+  sfxPlace,
+  sfxShard,
+  sfxWarp,
+  sfxWin,
+  toggleMute,
+  wakeAudio,
 } from './audio.js';
 
 const params = new URLSearchParams(window.location.search);
+const startSeed = Number.parseInt(params.get('seed') ?? '7', 10) || 7;
 const shotName = params.get('shot');
-const requestedSeed = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(requestedSeed) ? requestedSeed : Math.floor(Math.random() * 4294967296);
-
 const canvas = document.getElementById('game');
-const atlas = buildAtlas();
-const hud = new Hud({ atlas, onAction: handleAction });
 
-hud.setLoading(0);
-
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.Fog(0xc8b79c, 52, 158);
+scene.background = new THREE.Color(SKY.bottom);
+scene.fog = new THREE.FogExp2(SKY.fog, 0.0072);
 
-const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 420);
-camera.rotation.order = 'YXZ';
+const camera = new THREE.PerspectiveCamera(74, window.innerWidth / window.innerHeight, 0.08, 600);
 
-const world = new World(seed, atlas);
+const hud = new Hud();
 const quest = new Quest();
-const mischiefRoot = new THREE.Group();
-scene.add(mischiefRoot);
+const keys = { forward: false, back: false, left: false, right: false, jump: false, sprint: false };
 
-let inventory = Object.fromEntries(STARTING_BLOCKS);
-let selectedSlot = 0;
+let atlas = null;
+let world = null;
 let avatar = null;
 let mischief = null;
-let target = null;
-let mineClock = 0;
-let mouseDown = false;
+let staged = false;
+let lastMode = MODE.TITLE;
+let running = false;
+let mineTimer = 0;
+let seedCounter = startSeed;
+let selected = HOTBAR[0];
+let inventory = startingInventory();
+let crystals = [];
 let locked = false;
-let shake = 0;
-let startedOnce = false;
-let busy = false;
-let frames = 0;
-let shotReady = false;
-let clock = 0;
+let shotFrames = 0;
+let shotPending = false;
+let sinceStart = 0;
 
-// ---------- sky, sun and light ----------
-
-const skyUniforms = {
-  uTop: { value: new THREE.Color(0x4f86ad) },
-  uHorizon: { value: new THREE.Color(0xf0c9a4) },
-  uSunDir: { value: new THREE.Vector3(-0.38, 0.33, -0.86).normalize() },
-  uSunColor: { value: new THREE.Color(0xffe4b0) },
-};
-
-const skyMaterial = new THREE.ShaderMaterial({
-  uniforms: skyUniforms,
-  side: THREE.BackSide,
-  depthWrite: false,
-  depthTest: false,
-  fog: false,
-  vertexShader: `
-    varying vec3 vDirection;
-    void main() {
-      vDirection = position;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    }
-  `,
-  fragmentShader: `
-    uniform vec3 uTop;
-    uniform vec3 uHorizon;
-    uniform vec3 uSunDir;
-    uniform vec3 uSunColor;
-    varying vec3 vDirection;
-    void main() {
-      vec3 dir = normalize(vDirection);
-      float height = clamp(dir.y, -0.2, 1.0);
-      vec3 color = mix(uHorizon, uTop, pow(max(height, 0.0), 0.52));
-      if (height < 0.0) color = mix(uHorizon * 0.72, color, smoothstep(-0.2, 0.0, height));
-      float sun = max(dot(dir, normalize(uSunDir)), 0.0);
-      color += uSunColor * pow(sun, 220.0) * 1.6;
-      color += uSunColor * pow(sun, 9.0) * 0.16;
-      gl_FragColor = vec4(color, 1.0);
-      #include <colorspace_fragment>
-    }
-  `,
-});
-
-const skyGroup = new THREE.Group();
-scene.add(skyGroup);
-const skyDome = new THREE.Mesh(new THREE.SphereGeometry(360, 32, 18), skyMaterial);
-skyDome.renderOrder = -20;
-skyDome.frustumCulled = false;
-skyGroup.add(skyDome);
-
-const sunDisc = new THREE.Mesh(
-  new THREE.SphereGeometry(7.5, 16, 12),
-  new THREE.MeshBasicMaterial({ color: 0xfff3cd, fog: false, depthWrite: false }),
-);
-sunDisc.renderOrder = -19;
-skyGroup.add(sunDisc);
-
-const hemiLight = new THREE.HemisphereLight(0xdcefe4, 0x4d4632, 0.9);
-scene.add(hemiLight);
-scene.add(new THREE.AmbientLight(0xbfd6cf, 0.32));
-
-const sunLight = new THREE.DirectionalLight(0xffe0b8, 1.45);
-sunLight.position.set(-60, 74, -110);
-scene.add(sunLight);
-scene.add(sunLight.target);
-
-const cloudMaterial = new THREE.MeshLambertMaterial({ color: 0xf7e8d4, transparent: true, opacity: 0.42, depthWrite: false });
-const clouds = new THREE.Group();
-for (let i = 0; i < 9; i++) {
-  const cloud = new THREE.Mesh(new THREE.BoxGeometry(10 + Math.random() * 18, 0.9, 5 + Math.random() * 8), cloudMaterial);
-  cloud.position.set((Math.random() - 0.5) * 190, 39 + Math.random() * 8, (Math.random() - 0.5) * 190);
-  clouds.add(cloud);
-}
-scene.add(clouds);
-
-// ---------- shard auras ----------
-
-function makeAuraTexture() {
-  const size = 64;
-  const surface = document.createElement('canvas');
-  surface.width = size;
-  surface.height = size;
-  const ctx = surface.getContext('2d');
-  const gradient = ctx.createRadialGradient(size / 2, size / 2, 1, size / 2, size / 2, size / 2);
-  gradient.addColorStop(0, 'rgba(190,255,246,0.95)');
-  gradient.addColorStop(0.35, 'rgba(110,245,226,0.45)');
-  gradient.addColorStop(1, 'rgba(70,220,205,0)');
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, size, size);
-  const texture = new THREE.CanvasTexture(surface);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  return texture;
-}
-
-const auraTexture = makeAuraTexture();
-const auraMaterial = new THREE.SpriteMaterial({
-  map: auraTexture,
-  color: HUES.shard,
-  transparent: true,
-  opacity: 0.55,
-  depthWrite: false,
-  blending: THREE.AdditiveBlending,
-});
-const auras = new Map();
-const auraGroup = new THREE.Group();
-scene.add(auraGroup);
-
-function auraKey(x, y, z) {
-  return `${x},${y},${z}`;
-}
-
-function syncAuras() {
-  const live = new Set();
-  for (const shard of world.shards) {
-    const key = auraKey(shard.x, shard.y, shard.z);
-    live.add(key);
-    if (auras.has(key)) continue;
-    const sprite = new THREE.Sprite(auraMaterial);
-    sprite.position.set(shard.x + 0.5, shard.y + 0.5, shard.z + 0.5);
-    sprite.scale.setScalar(1.5);
-    sprite.userData.phase = Math.random() * Math.PI * 2;
-    auraGroup.add(sprite);
-    auras.set(key, sprite);
-  }
-  for (const [key, sprite] of auras) {
-    if (live.has(key)) continue;
-    auraGroup.remove(sprite);
-    auras.delete(key);
-  }
-}
-
-// ---------- highlight ----------
+const crystalGroup = new THREE.Group();
+crystalGroup.name = 'shard-lights';
 
 const highlight = new THREE.LineSegments(
-  new THREE.EdgesGeometry(new THREE.BoxGeometry(1.006, 1.006, 1.006)),
-  new THREE.LineBasicMaterial({ color: 0xffe9ad, transparent: true, opacity: 0.9 }),
+  new THREE.EdgesGeometry(new THREE.BoxGeometry(1.004, 1.004, 1.004)),
+  new THREE.LineBasicMaterial({ color: 0xa9fff3, transparent: true, opacity: 0.75, depthTest: true }),
 );
 highlight.visible = false;
 scene.add(highlight);
 
-// ---------- input ----------
 
-const keys = Object.create(null);
+// ---- sky and light ----------------------------------------------------------------------------
 
-window.addEventListener('keydown', (event) => {
-  if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.code)) event.preventDefault();
-  keys[event.code] = true;
-  if (event.code === 'KeyM') hud.toast(toggleMute() ? 'Sound muted' : 'Sound on');
+function buildSky() {
+  const skyGeometry = new THREE.SphereGeometry(320, 24, 16);
+  const skyMaterial = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+    uniforms: {
+      low: { value: new THREE.Color(SKY.bottom) },
+      high: { value: new THREE.Color(SKY.top) },
+    },
+    vertexShader: `
+      varying float vHeight;
+      void main() {
+        vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+        vHeight = normalize(worldPosition.xyz).y;
+        gl_Position = projectionMatrix * viewMatrix * worldPosition;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 low;
+      uniform vec3 high;
+      varying float vHeight;
+      void main() {
+        float t = clamp(vHeight * 0.5 + 0.5, 0.0, 1.0);
+        gl_FragColor = vec4(mix(low, high, pow(t, 0.8)), 1.0);
+      }
+    `,
+  });
+  scene.add(new THREE.Mesh(skyGeometry, skyMaterial));
 
-  if (event.code === 'KeyR' && !busy) {
-    startRun(true);
+  const count = 900;
+  const positions = new Float32Array(count * 3);
+  const noise = makeNoise2D(startSeed + 5, 4);
+  for (let i = 0; i < count; i++) {
+    const theta = noise(i * 3.7, 1.3) * Math.PI * 2;
+    const phi = Math.acos(2 * noise(i * 2.1, 9.7) - 1);
+    const radius = 180 + noise(i * 5.3, 4.1) * 100;
+    positions[i * 3] = Math.sin(phi) * Math.cos(theta) * radius;
+    positions[i * 3 + 1] = Math.cos(phi) * radius * 0.8;
+    positions[i * 3 + 2] = Math.sin(phi) * Math.sin(theta) * radius;
+  }
+  const starGeometry = new THREE.BufferGeometry();
+  starGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  const starMaterial = new THREE.PointsMaterial({
+    color: SKY.star,
+    size: 1.6,
+    sizeAttenuation: true,
+    transparent: true,
+    opacity: 0.8,
+    depthWrite: false,
+    fog: false,
+  });
+  scene.add(new THREE.Points(starGeometry, starMaterial));
+
+  scene.add(new THREE.HemisphereLight(0xb8ddff, 0x3a3222, 1.35));
+  const sun = new THREE.DirectionalLight(0xfff1cf, 2.0);
+  sun.position.set(48, 78, 26);
+  scene.add(sun);
+  const rim = new THREE.DirectionalLight(0x5be8d6, 0.45);
+  rim.position.set(-40, 12, -55);
+  scene.add(rim);
+}
+
+// ---- run state --------------------------------------------------------------------------------
+
+function startingInventory() {
+  const inventory = {};
+  for (const [id, count] of STARTING_BLOCKS) inventory[id] = count;
+  return inventory;
+}
+
+function attachWorld(nextWorld) {
+  if (world) {
+    scene.remove(world.group);
+    for (const chunk of world.chunks) chunk.mesh?.geometry.dispose();
+  }
+  world = nextWorld;
+  world.attach(scene, atlas);
+  if (mischief) mischief.setWorld(world);
+  buildCrystals();
+}
+
+function buildCrystals() {
+  crystalGroup.clear();
+  crystals = [];
+  scene.add(crystalGroup);
+  const geometry = new THREE.OctahedronGeometry(0.33, 0);
+  for (const shard of world.shardList()) {
+    if (world.get(shard.x, shard.y, shard.z) !== BLOCK.SHARD) continue;
+    const material = new THREE.MeshBasicMaterial({ color: 0x9dfff4, transparent: true, opacity: 0.85 });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(shard.x + 0.5, shard.y + 0.5, shard.z + 0.5);
+    crystalGroup.add(mesh);
+    crystals.push({ mesh, x: shard.x, y: shard.y, z: shard.z, phase: Math.random() * Math.PI * 2 });
+  }
+}
+
+function currentInventoryView() {
+  return {
+    [BLOCK.LOAM]: inventory[BLOCK.LOAM] ?? 0,
+    [BLOCK.SLATE]: inventory[BLOCK.SLATE] ?? 0,
+    [BLOCK.CHALK]: inventory[BLOCK.CHALK] ?? 0,
+    [BLOCK.AMBERWOOD]: inventory[BLOCK.AMBERWOOD] ?? 0,
+    [BLOCK.CANOPY]: inventory[BLOCK.CANOPY] ?? 0,
+    [BLOCK.SHALE]: inventory[BLOCK.SHALE] ?? 0,
+  };
+}
+
+function refreshHud() {
+  hud.setShards(quest.shards, quest.shardGoal);
+  hud.setMischief(quest.mischief);
+  hud.setScore(quest.score);
+  hud.setInventory(currentInventoryView());
+  hud.setTime(quest.elapsed);
+}
+
+function selectBlock(id) {
+  if (!HOTBAR.includes(id)) return;
+  selected = id;
+  hud.setSelected(id);
+  hud.setInventory(currentInventoryView());
+  sfxClick();
+}
+
+function syncMode() {
+  const mode = quest.mode;
+  if (mode === lastMode) return;
+  lastMode = mode;
+  if (mode === MODE.WON) {
+    sfxWin();
+    hud.show(MODE.WON, quest);
+    releasePointer();
+  } else if (mode === MODE.LOST) {
+    sfxLose();
+    hud.show(MODE.LOST, quest);
+    releasePointer();
+  } else if (mode === MODE.PLAYING) {
+    hud.hide();
+  } else if (mode === MODE.PAUSED) {
+    hud.show(MODE.PAUSED, quest);
+  }
+}
+
+function startRun() {
+  wakeAudio();
+  quest.begin();
+  inventory = startingInventory();
+  selected = HOTBAR[0];
+  mineTimer = 0;
+  lastMode = MODE.PLAYING;
+  hud.hide();
+  hud.setSelected(selected);
+  refreshHud();
+  sfxClick();
+  lockPointer();
+}
+
+function restartRun() {
+  seedCounter = (Math.imul(seedCounter, 1664525) + 1013904223) >>> 0;
+  const nextWorld = new World(seedCounter);
+  attachWorld(nextWorld);
+  avatar.respawn(world);
+  mischief.clear();
+  quest.begin();
+  inventory = startingInventory();
+  selected = HOTBAR[0];
+  mineTimer = 0;
+  lastMode = MODE.PLAYING;
+  hud.hide();
+  hud.setSelected(selected);
+  hud.setCompass(0, null);
+  hud.setShards(0, quest.shardGoal);
+  hud.setMischief(0);
+  hud.setScore(0);
+  hud.setInventory(currentInventoryView());
+  hud.toast('A freshly shaped mine. Careful with the third block.', 'good');
+  lockPointer();
+}
+
+function lockPointer() {
+  if (shotName) return;
+  try {
+    const maybe = canvas.requestPointerLock();
+    if (maybe && typeof maybe.catch === 'function') maybe.catch(() => {});
+  } catch {
+    // Pointer lock can be refused outside a gesture; the pause overlay still offers the button.
+  }
+}
+
+function releasePointer() {
+  if (document.pointerLockElement === canvas) document.exitPointerLock();
+}
+
+// ---- interaction ------------------------------------------------------------------------------
+
+function pickTarget() {
+  if (!avatar) return null;
+  const eye = avatar.eye(new THREE.Vector3());
+  const direction = new THREE.Vector3();
+  camera.getWorldDirection(direction);
+  return world.raycast(eye, direction, REACH);
+}
+
+function updateHighlight() {
+  if (quest.mode !== MODE.PLAYING || staged) {
+    highlight.visible = false;
     return;
   }
-  if (!locked) return;
-  if (event.code.startsWith('Digit')) {
-    const digit = Number(event.code.slice(5));
-    if (digit >= 1 && digit <= HOTBAR.length) selectSlot(digit - 1);
+  const hit = pickTarget();
+  if (!hit) {
+    highlight.visible = false;
+    return;
   }
-  if (event.code === 'Escape' && quest.mode === MODE.PLAYING) document.exitPointerLock?.();
+  highlight.visible = true;
+  highlight.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
+  if (hit.id === BLOCK.SHARD) highlight.material.color.setHex(0xffe27a);
+  else if (hit.id === BLOCK.WARDEN) highlight.material.color.setHex(0x8a93a8);
+  else highlight.material.color.setHex(0xa9fff3);
+}
+
+function removeCrystal(x, y, z) {
+  const index = crystals.findIndex((c) => c.x === x && c.y === y && c.z === z);
+  if (index >= 0) {
+    crystalGroup.remove(crystals[index].mesh);
+    crystals[index].mesh.material.dispose();
+    crystals.splice(index, 1);
+  }
+}
+
+function tryMine() {
+  if (quest.mode !== MODE.PLAYING || mineTimer > 0) return;
+  const hit = pickTarget();
+  if (!hit) return;
+  const { x, y, z, id } = hit;
+
+  if (id === BLOCK.WARDEN) {
+    mineTimer = 0.35;
+    sfxMine();
+    hud.toast('Wardenstone holds. The island sits on it.', 'info');
+    return;
+  }
+
+  mineTimer = MINE_COOLDOWN;
+
+  if (id === BLOCK.SHARD) {
+    world.set(x, y, z, BLOCK.AIR);
+    removeCrystal(x, y, z);
+    quest.addShard();
+    sfxShard();
+    refreshHud();
+    hud.toast(`Shard ${quest.shards}/${quest.shardGoal} banked — the meter calms.`, 'good');
+    syncMode();
+    return;
+  }
+
+  const rebellion = mischief.roll();
+  world.set(x, y, z, BLOCK.AIR);
+
+  if (rebellion) {
+    quest.mineRevolted();
+    const result = mischief.play(rebellion, id, x, y, z);
+    if (rebellion === 'bounce') {
+      sfxBounce();
+      hud.toast(`Bounce! The ${BLOCKS[id].name.toLowerCase()} ricocheted out of reach. +${MISCHIEF_GAIN}% mischief.`, 'bad');
+    } else if (rebellion === 'burst') {
+      sfxBurst();
+      hud.toast(`Burst! The ${BLOCKS[id].name.toLowerCase()} shattered into bits. +${MISCHIEF_GAIN}% mischief.`, 'bad');
+    } else {
+      sfxWarp();
+      const where = result.landed ? ` It planted itself ${Math.round(Math.hypot(result.landed.x - x, result.landed.z - z))} m away.` : '';
+      hud.toast(`Warp!${where} +${MISCHIEF_GAIN}% mischief.`, 'bad');
+    }
+  } else {
+    quest.mineClean();
+    inventory[id] = (inventory[id] ?? 0) + 1;
+    sfxMine();
+    hud.setInventory(currentInventoryView());
+  }
+
+  refreshHud();
+  syncMode();
+}
+
+function blockOverlapsPlayer(x, y, z) {
+  const hw = PLAYER.halfWidth;
+  const p = avatar.position;
+  return (
+    x + 1 > p.x - hw &&
+    x < p.x + hw &&
+    z + 1 > p.z - hw &&
+    z < p.z + hw &&
+    y + 1 > p.y &&
+    y < p.y + PLAYER.height
+  );
+}
+
+function tryPlace() {
+  if (quest.mode !== MODE.PLAYING) return;
+  const hit = pickTarget();
+  if (!hit) return;
+  const x = hit.x + hit.normal.x;
+  const y = hit.y + hit.normal.y;
+  const z = hit.z + hit.normal.z;
+  if (!world.inside(x, y, z)) return;
+  if (world.get(x, y, z) !== BLOCK.AIR) return;
+  if (blockOverlapsPlayer(x, y, z)) return;
+  if ((inventory[selected] ?? 0) <= 0) {
+    hud.toast(`Out of ${BLOCKS[selected].name.toLowerCase()} — mine more, if it lets you.`, 'info');
+    return;
+  }
+  world.set(x, y, z, selected);
+  inventory[selected] = (inventory[selected] ?? 0) - 1;
+  quest.place();
+  sfxPlace();
+  refreshHud();
+  hud.setInventory(currentInventoryView());
+  syncMode();
+}
+
+// ---- input ------------------------------------------------------------------------------------
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+window.addEventListener('keydown', (event) => {
+  if (event.repeat) return;
+  switch (event.code) {
+    case 'KeyW':
+    case 'ArrowUp':
+      keys.forward = true;
+      break;
+    case 'KeyS':
+    case 'ArrowDown':
+      keys.back = true;
+      break;
+    case 'KeyA':
+    case 'ArrowLeft':
+      keys.left = true;
+      break;
+    case 'KeyD':
+    case 'ArrowRight':
+      keys.right = true;
+      break;
+    case 'Space':
+      keys.jump = true;
+      event.preventDefault();
+      break;
+    case 'ShiftLeft':
+    case 'ShiftRight':
+      keys.sprint = true;
+      break;
+    case 'KeyR':
+      if (!shotName) restartRun();
+      break;
+    case 'KeyM': {
+      const muted = toggleMute();
+      hud.toast(muted ? 'Sound off.' : 'Sound on.', 'info');
+      break;
+    }
+    case 'Digit1':
+    case 'Digit2':
+    case 'Digit3':
+    case 'Digit4':
+    case 'Digit5':
+    case 'Digit6': {
+      const index = Number(event.code.slice(-1)) - 1;
+      selectBlock(HOTBAR[index]);
+      break;
+    }
+    case 'Escape':
+      break;
+    default:
+      break;
+  }
 });
 
 window.addEventListener('keyup', (event) => {
-  delete keys[event.code];
-});
-
-window.addEventListener('blur', () => {
-  for (const key of Object.keys(keys)) delete keys[key];
-  mouseDown = false;
-});
-
-document.addEventListener('mousemove', (event) => {
-  if (!locked || !avatar) return;
-  avatar.look(event.movementX || 0, event.movementY || 0);
-});
-
-canvas.addEventListener('mousedown', (event) => {
-  if (quest.mode === MODE.TITLE || quest.finished || quest.mode === MODE.PAUSED) return;
-  if (event.button === 0) {
-    mouseDown = true;
-    mineClock = 0;
-  } else if (event.button === 2) {
-    placeBlock();
+  switch (event.code) {
+    case 'KeyW':
+    case 'ArrowUp':
+      keys.forward = false;
+      break;
+    case 'KeyS':
+    case 'ArrowDown':
+      keys.back = false;
+      break;
+    case 'KeyA':
+    case 'ArrowLeft':
+      keys.left = false;
+      break;
+    case 'KeyD':
+    case 'ArrowRight':
+      keys.right = false;
+      break;
+    case 'Space':
+      keys.jump = false;
+      break;
+    case 'ShiftLeft':
+    case 'ShiftRight':
+      keys.sprint = false;
+      break;
+    default:
+      break;
   }
 });
 
-window.addEventListener('mouseup', (event) => {
-  if (event.button === 0) mouseDown = false;
+window.addEventListener('blur', () => {
+  keys.forward = keys.back = keys.left = keys.right = keys.jump = keys.sprint = false;
+});
+
+canvas.addEventListener('mousedown', (event) => {
+  if (quest.mode === MODE.PLAYING && !locked) {
+    lockPointer();
+    return;
+  }
+  if (quest.mode !== MODE.PLAYING) return;
+  if (event.button === 0) tryMine();
+  if (event.button === 2) tryPlace();
 });
 
 canvas.addEventListener('contextmenu', (event) => event.preventDefault());
 
 window.addEventListener('wheel', (event) => {
-  if (!locked || quest.mode !== MODE.PLAYING) return;
-  event.preventDefault();
-  selectSlot(selectedSlot + Math.sign(event.deltaY));
-}, { passive: false });
+  if (quest.mode !== MODE.PLAYING) return;
+  const direction = event.deltaY > 0 ? 1 : -1;
+  const index = HOTBAR.indexOf(selected);
+  selectBlock(HOTBAR[(index + direction + HOTBAR.length) % HOTBAR.length]);
+});
+
+window.addEventListener('mousemove', (event) => {
+  if (document.pointerLockElement === canvas && avatar && quest.mode === MODE.PLAYING && !staged) {
+    avatar.look(event.movementX || 0, event.movementY || 0);
+  }
+});
 
 document.addEventListener('pointerlockchange', () => {
   locked = document.pointerLockElement === canvas;
-  if (!locked) {
-    mouseDown = false;
-    for (const key of Object.keys(keys)) delete keys[key];
-    if (quest.mode === MODE.PLAYING) pauseRun();
-  }
-});
-
-window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.setSize(window.innerWidth, window.innerHeight);
-});
-
-function requestPointerLock() {
-  wakeAudio();
-  const result = canvas.requestPointerLock?.();
-  if (result && typeof result.catch === 'function') result.catch(() => {});
-}
-
-// ---------- run control ----------
-
-function selectSlot(index) {
-  selectedSlot = ((index % HOTBAR.length) + HOTBAR.length) % HOTBAR.length;
-  hud.select(selectedSlot);
-  hud.setItemName(BLOCKS[HOTBAR[selectedSlot]].name);
-}
-
-function handleAction() {
-  if (busy) return;
-  if (quest.mode === MODE.PAUSED) {
-    quest.mode = MODE.PLAYING;
-    hud.hideOverlay();
-    requestPointerLock();
-    sfxClick();
-    return;
-  }
-  startRun(quest.mode !== MODE.TITLE);
-}
-
-async function startRun(freshMine) {
-  if (busy || !avatar) return;
-  busy = true;
-  wakeAudio();
-  sfxClick();
-
-  if (freshMine) {
-    for (const child of [...world.group.children]) {
-      world.group.remove(child);
-      child.geometry?.dispose();
+  document.body.classList.toggle('is-locked', locked);
+  if (staged) return;
+  if (locked) {
+    if (quest.mode === MODE.PAUSED) {
+      quest.resume();
+      hud.hide();
     }
-    world.chunks.clear();
-    world.data.fill(0);
-    world.shards.length = 0;
-    world.seed = Math.floor(Math.random() * 4294967296);
-    world.noise = makeNoise2D(world.seed);
-    world.generate();
-    hud.toast('Shaping a fresh mine\u2026');
-    await world.meshAll(null);
-    avatar.spawn();
+  } else if (quest.mode === MODE.PLAYING) {
+    quest.pause();
+    syncMode();
   }
+});
 
-  quest.reset();
-  quest.begin();
-  inventory = Object.fromEntries(STARTING_BLOCKS);
-  mischief.clear();
-  syncAuras();
-  hud.setGoal(quest.goal);
-  hud.setInventory(inventory);
-  hud.select(selectedSlot);
-  hud.hideOverlay();
-  hud.dim(false);
-  hud.update(quest, compassHint());
-  requestPointerLock();
-  busy = false;
-
-  if (!startedOnce) {
-    startedOnce = true;
-    setTimeout(() => {
-      if (quest.mode === MODE.PLAYING) hud.toast('About one in three blocks fights back. Watch the mischief meter.', 'bounce');
-    }, 700);
+hud.onPrimary = () => {
+  if (!running) return;
+  if (quest.mode === MODE.PAUSED) {
+    lockPointer();
+  } else if (quest.mode === MODE.WON || quest.mode === MODE.LOST) {
+    restartRun();
+  } else if (quest.mode === MODE.TITLE) {
+    startRun();
   }
-}
-
-function pauseRun() {
-  quest.mode = MODE.PAUSED;
-  hud.setOverlay('paused', quest);
-}
-
-function finishRun(result) {
-  quest.mode = result;
-  mouseDown = false;
-  document.exitPointerLock?.();
-  hud.setOverlay(result, quest);
-  if (result === MODE.WON) sfxWin();
-  else sfxLose();
-  if (!shotName) {
-    hud.toast(result === MODE.WON ? 'The mine settles. Every shard is yours.' : 'The mischief boils over.', result === MODE.WON ? 'shard' : 'burst');
-  }
-}
-
-// ---------- mining, building ----------
-
-function updateTarget() {
-  if (!avatar) return;
-  target = avatar.aim(world, REACH);
-  if (target) {
-    highlight.visible = true;
-    highlight.position.set(target.x + 0.5, target.y + 0.5, target.z + 0.5);
-  } else {
-    highlight.visible = false;
-  }
-}
-
-function mischiefLine(kind, name) {
-  if (kind === 'bounce') return `The ${name} sprang off your pick and ricocheted away!`;
-  if (kind === 'warp') return `The ${name} warped across the valley and replanted itself!`;
-  return `The ${name} burst into angry little cubes!`;
-}
-
-function mineBlock() {
-  if (!target) return;
-  const { x, y, z } = target;
-  const id = world.get(x, y, z);
-  if (id === BLOCK.AIR) return;
-  if (id === BLOCK.WARDENSTONE) {
-    hud.toast('Wardenstone holds. Even the mischief is afraid of it.', 'bounce');
-    return;
-  }
-
-  world.set(x, y, z, BLOCK.AIR, true);
-  quest.mine();
-  target = null;
-  highlight.visible = false;
-
-  if (id === BLOCK.PRISM) {
-    world.takeShard(x, y, z);
-    const won = quest.recoverShard();
-    syncAuras();
-    sfxShard();
-    hud.toast(`Prism shard recovered! ${quest.shards}/${quest.goal} \u2014 the mine calms.`, 'shard');
-    hud.setInventory(inventory);
-    if (won) finishRun(MODE.WON);
-    return;
-  }
-
-  const kind = mischief.attempt(x, y, z, id, avatar.pos);
-  if (kind) {
-    const lost = quest.addMischief();
-    hud.toast(`${mischiefLine(kind, BLOCKS[id].name)}  +${MISCHIEF_GAIN}% mischief`, kind);
-    shake = Math.max(shake, kind === 'burst' ? 0.16 : 0.06);
-    if (kind === 'bounce') sfxBounce();
-    else if (kind === 'burst') sfxBurst();
-    else sfxWarp();
-    if (lost) finishRun(MODE.LOST);
-    return;
-  }
-
-  inventory[id] = (inventory[id] ?? 0) + 1;
-  mischief.spawnCrumbs(x + 0.5, y + 0.5, z + 0.5, id, 5, 2.1, 0.13);
-  sfxMine();
-  hud.setInventory(inventory);
-  hud.update(quest, compassHint());
-}
-
-function placeBlock() {
-  if (!target) return;
-  const x = target.x + target.normal.x;
-  const y = target.y + target.normal.y;
-  const z = target.z + target.normal.z;
-  if (y < 0 || y >= WORLD.height) return;
-  if (world.get(x, y, z) !== BLOCK.AIR) return;
-  if (avatar.intersectsBlock(x, y, z)) return;
-
-  const id = HOTBAR[selectedSlot];
-  if ((inventory[id] ?? 0) <= 0) {
-    hud.toast(`No ${BLOCKS[id].name} blocks left \u2014 mine some first.`, 'bounce');
-    return;
-  }
-  if (world.set(x, y, z, id, true)) {
-    inventory[id] -= 1;
-    quest.place();
-    sfxPlace();
-    hud.setInventory(inventory);
-    hud.update(quest, compassHint());
-    target = null;
-    highlight.visible = false;
-  }
-}
-
-// ---------- camera, compass, loop ----------
-
-function compassHint() {
-  if (!avatar || world.shards.length === 0) return null;
-  const nearest = world.nearestShard(avatar.pos);
-  if (!nearest) return null;
-  const dx = nearest.shard.x + 0.5 - avatar.pos.x;
-  const dz = nearest.shard.z + 0.5 - avatar.pos.z;
-  const targetBearing = Math.atan2(dx, dz);
-  const forwardBearing = Math.atan2(-Math.sin(avatar.yaw), -Math.cos(avatar.yaw));
-  let relative = targetBearing - forwardBearing;
-  while (relative > Math.PI) relative -= Math.PI * 2;
-  while (relative < -Math.PI) relative += Math.PI * 2;
-  return { degrees: (-relative * 180) / Math.PI, distance: nearest.distance };
-}
-
-function applyCamera() {
-  if (!avatar) return;
-  camera.position.copy(avatar.eyePos);
-  camera.rotation.x = avatar.pitch;
-  camera.rotation.y = avatar.yaw;
-  camera.rotation.z = 0;
-  if (shake > 0.001) {
-    camera.position.x += (Math.random() - 0.5) * shake;
-    camera.position.y += (Math.random() - 0.5) * shake;
-    camera.rotation.z += (Math.random() - 0.5) * shake * 0.35;
-  }
-  skyGroup.position.copy(camera.position);
-  sunDisc.position.copy(skyUniforms.uSunDir.value).multiplyScalar(320);
-  sunLight.position.copy(avatar.pos).add(new THREE.Vector3(-60, 74, -110));
-  sunLight.target.position.copy(avatar.pos);
-}
-
-function updateAuras(dt) {
-  clock += dt;
-  for (const sprite of auras.values()) {
-    const phase = sprite.userData.phase ?? 0;
-    const pulse = 1.5 + Math.sin(clock * 2.2 + phase) * 0.16;
-    sprite.scale.setScalar(pulse);
-    sprite.position.y += Math.sin(clock * 1.6 + phase) * dt * 0.06;
-  }
-  for (const cloud of clouds.children) {
-    cloud.position.x += dt * 0.55;
-    if (cloud.position.x > 120) cloud.position.x = -120;
-  }
-}
-
-const inputState = {
-  forward: false,
-  back: false,
-  left: false,
-  right: false,
-  jump: false,
-  sprint: false,
 };
 
-function readMovement() {
-  inputState.forward = !!(keys.KeyW || keys.ArrowUp);
-  inputState.back = !!(keys.KeyS || keys.ArrowDown);
-  inputState.left = !!(keys.KeyA || keys.ArrowLeft);
-  inputState.right = !!(keys.KeyD || keys.ArrowRight);
-  inputState.jump = !!keys.Space;
-  inputState.sprint = !!(keys.ShiftLeft || keys.ShiftRight);
-  return inputState;
+hud.onSelect = (id) => selectBlock(id);
+
+// ---- frame loop -------------------------------------------------------------------------------
+
+let lastFrame = performance.now();
+let hudClock = 0;
+
+function nearestShard() {
+  if (!avatar) return null;
+  let best = null;
+  let bestDistance = Infinity;
+  for (const shard of crystals) {
+    const dx = shard.x + 0.5 - avatar.position.x;
+    const dz = shard.z + 0.5 - avatar.position.z;
+    const dy = shard.y + 0.5 - (avatar.position.y + PLAYER.eye);
+    const distance = Math.hypot(dx, dz);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = { shard, dx, dz, dy, distance };
+    }
+  }
+  return best;
 }
 
-let last = performance.now();
+function updateCompass() {
+  const near = nearestShard();
+  if (!near) {
+    hud.setCompass(0, null);
+    return;
+  }
+  const targetYaw = Math.atan2(-near.dx, -near.dz);
+  let delta = targetYaw - avatar.yaw;
+  while (delta > Math.PI) delta -= Math.PI * 2;
+  while (delta < -Math.PI) delta += Math.PI * 2;
+  hud.setCompass(-delta * (180 / Math.PI), near.distance);
+}
 
-function frame(now) {
-  // A screenshot scene paints a few frames and then holds still, so a capture is not fighting a
-  // software renderer for the next frame.
-  if (!(shotName && shotReady)) requestAnimationFrame(frame);
-  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
-  last = now;
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now();
+  const dt = Math.min(0.05, (now - lastFrame) / 1000);
+  lastFrame = now;
 
-  if (quest.mode === MODE.PLAYING && avatar) {
-    quest.tick(dt);
-    avatar.update(dt, readMovement());
-    updateTarget();
-    mineClock -= dt;
-    if (mouseDown && mineClock <= 0) {
-      mineBlock();
-      mineClock = MINE_COOLDOWN;
-    }
-    mischief.update(dt);
-    shake = Math.max(0, shake - dt * 1.3);
-  } else {
-    target = null;
-    highlight.visible = false;
+  if (!world) {
+    renderer.render(scene, camera);
+    return;
   }
 
-  updateAuras(quest.mode === MODE.PLAYING ? dt : dt * 0.35);
-  applyCamera();
-  hud.update(quest, compassHint());
+  sinceStart += dt;
+  if (!staged) {
+    if (quest.mode === MODE.PLAYING) {
+      avatar.update(dt, keys);
+      quest.tick(dt);
+      mineTimer = Math.max(0, mineTimer - dt);
+    }
+    if (quest.mode === MODE.PLAYING && avatar.position.y < -6) {
+      quest.fellIntoVoid();
+      hud.toast('You fell off the island. The mine keeps what it catches.', 'bad');
+      syncMode();
+    }
+  } else {
+    mineTimer = Math.max(0, mineTimer - dt);
+  }
+
+  avatar.syncCamera(camera);
+  world.rebuildDirty(4);
+  mischief.update(dt);
+
+  for (let i = 0; i < crystals.length; i++) {
+    const crystal = crystals[i];
+    crystal.mesh.rotation.y += dt * 1.2;
+    crystal.mesh.rotation.x = Math.sin(sinceStart * 0.9 + crystal.phase) * 0.25;
+    crystal.mesh.position.y = crystal.y + 0.5 + Math.sin(sinceStart * 1.6 + crystal.phase) * 0.06;
+  }
+
+  updateHighlight();
+
+  hudClock += dt;
+  if (hudClock > 0.1 && quest.mode === MODE.PLAYING) {
+    hudClock = 0;
+    hud.setScore(quest.score);
+    hud.setTime(quest.elapsed);
+    hud.setInventory(currentInventoryView());
+    updateCompass();
+  }
+
   renderer.render(scene, camera);
 
-  frames += 1;
-  if (shotName && !shotReady && frames >= 3) {
-    shotReady = true;
-    window.__shotReady = true;
+  if (shotPending) {
+    shotFrames++;
+    if (shotFrames >= 4) {
+      shotPending = false;
+      window.__shotReady = true;
+    }
   }
 }
 
-// ---------- boot ----------
+// ---- boot -------------------------------------------------------------------------------------
 
-function cameraForShot() {
-  applyCamera();
-}
+const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
 
 async function boot() {
-  world.generate();
-  await world.meshAll((fraction) => hud.setLoading(fraction));
+  buildSky();
+  hud.show(MODE.TITLE, { loading: true });
+  hud.setLoading(6);
+  await nextFrame();
 
+  atlas = buildAtlas();
+  hud.setLoading(32);
+  await nextFrame();
+
+  const initial = new World(startSeed);
+  hud.setLoading(58);
+  await nextFrame();
+
+  world = initial;
   avatar = new Avatar(world);
-  mischief = new Mischief(scene, world, atlas);
-  scene.add(world.group);
-  syncAuras();
+  mischief = new Mischief(scene, atlas, world);
+  scene.add(crystalGroup);
+  hud.setLoading(74);
+  await nextFrame();
 
-  const shotContext = {
-    world,
-    avatar,
-    camera,
-    quest,
-    mischief,
-    hud,
-    inventory,
-    applyCamera: cameraForShot,
-    refreshHud: () => hud.update(quest, compassHint()),
-    syncAuras,
-  };
+  world.attach(scene, atlas);
+  hud.setLoading(92);
+  await nextFrame();
 
-  if (shotName && stageShot(shotName, shotContext)) {
-    inventory = shotContext.inventory;
-    hud.setInventory(inventory);
-    applyCamera();
-    hud.update(quest, compassHint());
-    last = performance.now();
-    requestAnimationFrame(frame);
-    return;
+  buildCrystals();
+  hud.setSelected(selected);
+  hud.setInventory(currentInventoryView());
+  hud.setShards(0, quest.shardGoal);
+  hud.setMischief(0);
+  hud.setScore(0);
+
+  if (shotName) {
+    staged = stageShot(shotName, { world, avatar, quest, hud, mischief, camera });
+    if (staged) {
+      canvas.classList.add('is-staged');
+      document.body.classList.add('is-staged');
+      lastMode = quest.mode;
+      shotPending = true;
+    }
   }
 
-  hud.loadingDone();
-  hud.setInventory(inventory);
-  hud.update(quest, compassHint());
-  last = performance.now();
-  requestAnimationFrame(frame);
+  if (!staged) hud.setLoading(100);
+  hud.setReady();
+
+  running = true;
+  renderer.render(scene, camera);
+  animate();
 }
 
-// A handy handle for playing with the mine from the console; harmless in normal play.
-window.__mischief = {
-  world,
-  quest,
-  camera,
-  get avatar() { return avatar; },
-  get target() { return target; },
-  selectSlot,
-  startRun,
-};
-
-boot();
+boot().catch((error) => {
+  console.error('Mischief Mine failed to boot', error);
+  const panel = document.getElementById('overlay-panel');
+  if (panel) {
+    panel.innerHTML =
+      '<p class="eyebrow">Boot failure</p><h1 class="title">The mine would not open</h1><p class="lede">Reload the page. WebGL is required; the error is in the console.</p>';
+  }
+});
